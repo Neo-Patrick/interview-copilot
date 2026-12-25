@@ -1,0 +1,530 @@
+# interview-copilot
+
+Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路采集 → 本地流式 ASR → 疑问句识别 → 题库优先命中 / OpenAI 兼容 LLM 兜底 → 置顶浮窗仅本机展示**。
+
+- 音频只在内存中处理，不落盘、不出本机；
+- 题库命中直接展示原文并流式生成口语融合版；未命中用去敏事实材料由大模型生成；
+- 支持四类题库（固定口径 / 纯项目事实 / 八股结合项目 / 纯知识题现场生成）、追问语境补全、话题锚点、逐句声纹说话人区分；
+- 个性化数据（题库、事实卡、文档地图、简历材料）默认不入库，本 README 给出**从零生成自己数据**的完整可复现方法。
+
+> **合规提示**：本工具仅用于个人模拟面试与表达练习，只做本机文本提示，不自动播报、不向会议注入内容、不代替本人回答。在真实面试中使用前，请确认不违反招聘方规则与会议平台条款。屏幕保护能力受操作系统与会议软件实现影响，属尽力而为。
+
+---
+
+## 目录
+
+1. [功能特性](#功能特性)
+2. [环境要求](#环境要求)
+3. [快速开始](#快速开始)
+4. [模型下载](#模型下载)
+5. [个性化数据生成方法（从零复现）](#个性化数据生成方法从零复现)
+6. [数据结构与 Schema](#数据结构与-schema)
+7. [界面操作](#界面操作)
+8. [双路采集与识别增强](#双路采集与识别增强)
+9. [配置说明](#配置说明)
+10. [目录结构](#目录结构)
+11. [联调、自检与故障排查](#联调自检与故障排查)
+12. [隐私边界与已知限制](#隐私边界与已知限制)
+13. [参考与许可证](#参考与许可证)
+
+---
+
+## 功能特性
+
+- **双路采集**：系统回环抓会议远端声音（标「面试官」/说话人 A/B/C），麦克风抓本人声音（标「我：」，只进入对话上下文，不触发提问）。
+- **本地流式 ASR**：`sherpa-onnx-node` + 流式双语 zipformer int8；可选 SenseVoice int8 对终句二次解码，提高沙哑/鼻音/快语速下准确率。
+- **识别增强**：叠字去重（保护「说说/讲讲/谢谢」等正常叠词）、同音纠错词典（`data/asr-fixes.json`）、音频峰值归一。
+- **说话人区分（可选）**：逐句声纹 embedding 与质心余弦相似度聚类，匿名标签 A/B/C。
+- **三层问答管线**：
+  1. BM25 高置信直中（毫秒级展示题库原文）；
+  2. 弱命中/未命中 → LLM 语境预分析（补全省略追问、定位文档锚点、判断是否题库变体/某题）；
+  3. 不属于题库 → 用 `facts.md` 事实材料兜底生成；确认命中题库的题再流式生成「AI 融合版」。
+- **context 补全**：结合文档地图（`docs-map.json`）+ 最近对话 + 当前话题锚点，把「它」「这块」「那为什么」这类追问补全为完整问题再检索/生成。
+- **四类题库**：`fixed`（固定口径）、`project`（纯项目事实）、`mix`（八股+项目事实）、`knowledge`（纯知识题，只存诚实边界与要点提纲，命中时现场 AI 生成）。题库支持应用内增删改/启用/搜索，新问法自动回写变体。
+- **会话留痕**：转写与问答记录保存为 `data/sessions/<时间>/session.json` 与 `transcript.md`（只含文本，不含音频）。
+
+---
+
+## 环境要求
+
+- Windows 11 x64
+- Node.js 22.12+ 与 npm（本项目开发时使用 Node 22.23 / npm 10.9；Electron 45 依赖要求 Node 22.12+）
+- 可访问大模型 API 的网络（默认 DeepSeek；也可填任意 OpenAI 兼容服务；不配 Key 时仅题库 BM25 链路可用）
+- 建议有可用的扬声器/耳机与麦克风
+
+---
+
+## 快速开始
+
+```bash
+# 1. 获取代码（GitHub 仓库地址替换为你的实际地址）
+git clone <你的仓库地址> interview-copilot
+cd interview-copilot
+
+# 2. 安装依赖
+npm install
+
+# 3. 下载模型到 models/（见下一节，必需流式模型；SenseVoice 与声纹模型可选）
+
+# 4. 用虚构示例数据初始化本地配置与 data/
+npm run init-data
+
+# 5. 编辑 config/local.json，填入你的 LLM apiKey（不配也可以先跑题库链路：
+#    fixed / project / mix 的 BM25 直中仍可用；knowledge 题与 AI 融合版/兜底生成需要 Key）
+#    也可用环境变量 DEEPSEEK_API_KEY
+
+# 6. 启动（或直接双击 start.bat）
+npm start
+```
+
+启动后屏幕正中弹出浮窗，自动开始回环收音；底部输入框可以手动输入问题。第一次使用建议按 README 的「个性化数据生成方法」把示例数据替换成自己的资料。
+
+没有真实数据时，示例数据包含 4 条虚构题（fixed / project / mix / knowledge 各 1 条），可以先用它熟悉界面和链路。
+
+---
+
+## 模型下载
+
+模型二进制体积较大且各自有许可证，**不随仓库分发**。请从 sherpa-onnx 官方 release 下载并放到以下路径（目录名需一致；若修改了目录名，请同步修改 `config/local.json` 的 `paths`）。
+
+| 用途 | 必需 | 官方下载地址 | 放置位置 | 必需文件 |
+|---|---|---|---|---|
+| 流式双语 ASR（zipformer int8） | 是 | https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2 | `models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/` | `encoder-epoch-99-avg-1.int8.onnx`、`decoder-epoch-99-avg-1.int8.onnx`、`joiner-epoch-99-avg-1.int8.onnx`、`tokens.txt` |
+| SenseVoice int8（终句二次解码） | 否（推荐） | https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2 | `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/` | `model.int8.onnx`、`tokens.txt` |
+| Campplus 声纹（说话人聚类） | 否（推荐） | https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx | `models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` | 该 `.onnx` 单文件 |
+
+PowerShell 7 示例：
+
+```powershell
+mkdir models
+curl.exe -L -o models\zipformer.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2"
+tar -xjf models\zipformer.tar.bz2 -C models
+
+curl.exe -L -o models\sensevoice.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2"
+tar -xjf models\sensevoice.tar.bz2 -C models
+
+curl.exe -L -o models\3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+```
+
+说明：
+
+- Windows 11 自带的 `tar` 一般可直接解压 `.tar.bz2`；若不可用请用 7-Zip 解压，确保解压后的目录位于 `models/` 下。
+- 如果暂时不下载 SenseVoice / 声纹模型：应用会自动降级（日志提示不可用），也可以在 `config/local.json` 显式关闭：`"asr": { "senseVoice": false }`、`"speaker": { "enabled": false }`。
+- 若下载缓慢，可使用 GitHub release 镜像/代理，但请从可信渠道获取并自行校验文件。
+- 模型许可证归各模型发布方所有，请遵守其许可条款。
+
+---
+
+## 个性化数据生成方法（从零复现）
+
+本工具的效果取决于你自己的数据：简历/项目事实、题库、文档地图。下面是一套**通用、可复现**的流程，任何人都可以按顺序生成自己的个性化数据；`prompts/` 目录提供了每一步可直接复制的提示词。
+
+### 数据流与文件职责
+
+| 文件 | 作用 | 是否发送给 LLM | 生成方式 |
+|---|---|---|---|
+| `data/profile/resume.md` · `self-intro.md` · `projects.md` | 你的原始资料底稿（项目事实、自我介绍稿、简历要点） | 否（除非你手动写入 facts/kb） | 自己编写/整理，可参考 `templates/profile/` |
+| `data/facts.md` | 去敏事实摘要，AI 兜底与融合版的事实依据 | **是**（每次问答相关调用） | 步骤 2 生成 |
+| `data/docs-map.json` | 话题锚点索引：id / title / summary，用于语境补全与话题定位 | **是**（仅摘要行） | 步骤 3 生成 |
+| `data/kb.json` | 四类题库：fixed / project / mix / knowledge | 命中时发送答案或提纲 | 步骤 4~7 生成/合并 |
+| `data/asr-fixes.json` | ASR 同音纠错词典（可选） | 否 | 步骤 8 维护 |
+| `config/local.json` | API Key、模型、阈值、快捷键 | 仅 API Key 作为请求头 | 从示例复制后填写 |
+| `data/sessions/` | 每次会话的转写与问答记录（文本） | 否 | 应用运行时生成 |
+
+> **隐私底线**：`facts.md`、题库答案、`knowledge` 提纲、文档地图摘要与最近对话文本会发送给你配置的大模型服务；音频永远只在本地内存处理。请按你的隐私要求对 `facts.md` 与题库去敏。
+
+### 生成顺序总览
+
+```
+templates/ 示例数据
+   │
+   ▼
+[1] 编写 data/profile/{resume,self-intro,projects}.md（真实底稿）
+   │
+   ▼
+[2] prompts/01-profile-to-facts.md  → data/facts.md（去敏事实卡+诚实边界）
+   │
+   ▼
+[3] prompts/02-docs-map.md          → data/docs-map.json（8~20 个话题锚点）
+   │
+   ▼
+[4] prompts/03-kb-fixed.md          → data/kb-fixed.json    ┐
+[5] prompts/04-kb-project.md        → data/kb-project.json  ├─ merge-kb.js → data/kb.json
+[6] prompts/05-kb-mix.md            → data/kb-mix.json      ┘
+   │
+   ▼
+[7] prompts/06-kb-knowledge.md      → data/kb-knowledge.json → add-knowledge.js
+   │
+   ▼
+[8] （可选）prompts/07-asr-fixes.md → data/asr-fixes.json
+   │
+   ▼
+[9] node scripts/validate-kb.js（errors=0, warns=0）
+   │
+   ▼
+[10] npm start → 手动/语音自测 → 按会话复盘持续更新
+```
+
+> 每条提示词的完整可复制文本在 `prompts/NN-*.md` 中；生成后都要**人工复核数字、口径与诚实边界**。任何大模型（DeepSeek/OpenAI 兼容接口/本地模型）均可使用；使用本地编码 agent 扫描项目目录时请遵守第 5 步的保密要求。
+
+### Step 1：准备个人资料底稿（`data/profile/`）
+
+参考 `templates/profile/` 新建三份文档（可沿用示例结构，替换为真实信息）：
+
+- `resume.md`：基本信息、技能、工作经历、项目要点；
+- `self-intro.md`：1 分钟 / 2 分钟自我介绍；
+- `projects.md`：每个项目的背景与目标、我的职责、关键方案与取舍、结果与数字（保留原始口径）、诚实边界。小节标题记下来，供后续 `factsRef` 引用（如 `projects.md#order-service`）。
+
+**要点**：数字一定写清口径（约/峰值/工作日口径/上线后），没有把握的不要写；把「没做过/只了解概念」单独列出来，后面会进入 `facts.md` 的诚实边界。
+
+### Step 2：生成去敏事实卡（`data/facts.md`）
+
+使用 [`prompts/01-profile-to-facts.md`](./prompts/01-profile-to-facts.md)：
+
+- 输入：步骤 1 的三份资料全文；
+- 输出：Markdown 结构的 `facts.md`（基本信息 / 工作经历 / 技术栈 / 代表项目 / 关键实现细节 / 诚实边界）；
+- 人工复核：逐条核对数字与口径、职责是否归属自己；删除手机号、邮箱、身份证、住址、客户机密等敏感信息（姓名用「候选人」或最小信息）；
+- 同步：简历/项目事实有变化时，这里和题库都要更新。
+
+### Step 3：生成文档地图（`data/docs-map.json`）
+
+使用 [`prompts/02-docs-map.md`](./prompts/02-docs-map.md)：
+
+- 输入：`facts.md` 与 `data/profile/` 三份资料（可先给摘要）；
+- 输出：JSON `{ version: 1, updatedAt, docs: [{ id, kind, title, file, summary }] }`；
+- 设计：8~20 个锚点（简历、自我介绍、每个代表作一个项目锚点、3~8 个常被追问的专题）；summary 60~180 字，覆盖关键词、口语说法、关键数字与诚实边界；`id` 用小写英文/短横线；`file` 指向 `data/profile/` 真实文件；
+- 人工复核：`JSON.parse` 通过、id 唯一；可把提示词插件的锚点 id 与题库的 `factsRef` 对齐。
+
+### Step 4：生成 fixed 类题库（固定口径题）
+
+使用 [`prompts/03-kb-fixed.md`](./prompts/03-kb-fixed.md)：
+
+- 输入：已有问答稿/模拟面试回答稿；
+- 输出：`data/kb-fixed.json`（`fixed` 类条目）；
+- 要点：自我介绍、离职原因、期望薪资、职业规划等可直接照背题；答案第一人称口语稿，180~320 字、2~4 个要点；追问逐条写成 `- 追问 N：问题 → 加答：一句话回答`（界面会折叠）；删除内部备注与「问：/答：/变体：」脚手架；
+- 合并：`node scripts/merge-kb.js data/kb-fixed.json`；也可直接在应用「题库」页逐条录入。
+
+### Step 5：生成 project 类题库（纯项目事实题）
+
+使用 [`prompts/04-kb-project.md`](./prompts/04-kb-project.md)：
+
+- 事实优先级：`facts.md`/`projects.md` 最高；其次是你提供的项目文档或只读项目目录；不得引入两者之外的经历、数字或技术细节；材料冲突时列出来待你确认；
+- **保密提醒**：如果用本地编码 agent 扫描公司项目代码，请先确认公司规定是否允许；不要上传密钥、配置密码、个人数据或无关文件；不能开放源码时用整理好的项目文档即可；
+- 输出：`data/kb-project.json`，建议 8~15 题，覆盖项目总览（2~3）、核心设计与难点（3~6）、数字与结果（1~2）、线上问题/边界（1~3）；
+- 字段：`numbersUsed`（答案中用到的数字/口径，必须逐字出现在 `answer`）、`factsRef`（指向 `projects.md#小节` 或其他资料路径）；
+- 合并：`node scripts/merge-kb.js data/kb-project.json`。
+
+### Step 6：生成 mix 类题库（八股 + 项目事实）
+
+使用 [`prompts/05-kb-mix.md`](./prompts/05-kb-mix.md)：
+
+- 输入：`facts.md`、`projects.md`、已生成的 project 题库；
+- 输出：`data/kb-mix.json`，5~10 题，主题聚焦项目真实接触过的方向（消息队列/缓存/数据库/并发/框架/分布式/前端等）；
+- 每题三段式：1. 原理/通用方案；2. 我项目里的真实做法（数字逐字保留口径）；3. 诚实边界（没做过/仅概念/无大流量实战绝不包装）；
+- 合并：`node scripts/merge-kb.js data/kb-mix.json`。
+
+### Step 7：生成 knowledge 类题库（纯知识题，现场 AI 生成）
+
+使用 [`prompts/06-kb-knowledge.md`](./prompts/06-kb-knowledge.md)：
+
+- 输入：project/mix 题库 JSON + `facts.md`；
+- 输出：`data/kb-knowledge.json`，5~15 题；每条只含：
+  - `question` / `variants` / `tags`
+  - `boundary`（诚实边界，按你的真实水平写：仅概念／仅基础使用／有实战范围）
+  - `outline`（80~200 字要点提纲：定义/原理、方案对比、取舍、与项目衔接的一句）
+  - `answer: ""`（必须为空）
+  - `sourceRef`（关联的 project/mix id）、`source`、`enabled`
+- 入库（幂等，会替换所有旧 knowledge 条目）：
+  ```bash
+  node scripts/add-knowledge.js
+  node scripts/validate-kb.js
+  ```
+- 运行时：命中 knowledge 题不展示固定原文，而是用 `boundary + outline + facts` 调 LLM 现场生成，界面徽标显示「知识题 · AI 生成」。
+
+### Step 8：维护 ASR 纠错词典（可选）
+
+参考 [`prompts/07-asr-fixes.md`](./prompts/07-asr-fixes.md)：
+
+- `data/asr-fixes.json` 格式：`{ "fixes": [["误识别", "正确"], ...] }`；
+- 规则：数组顺序依次替换（长词在前）；英文不区分大小写；仅收录反复出现、明确同音/近音、不易误伤日常表达的词对（不建议单字或常见短词）；
+- 来源：每次练习后对照 `data/sessions/<时间>/transcript.md` 的误识别；改完重启应用生效。
+
+### Step 9：校验题库
+
+```bash
+node scripts/validate-kb.js
+```
+
+校验内容：
+
+- schema：id 唯一、type 合法、question 非空、variants 非空（warn）、fixed/project/mix 有 answer、knowledge 有 boundary 且 answer 为空；
+- 元信息泄漏：answer 中不得出现「不照背」「代码核实」「内部备注」等内部说明；
+- `numbersUsed`：必须在同一题 `answer` 中出现；并尝试在 `facts.md` / `profile/*.md` 中溯源（未命中会提示，如数字来自代码/其他资料需人工确认）；
+- 与 `fixed` 题干查重（bigram Jaccard > 0.55 提示相似）。
+
+通过标准：`errors=0` 且 `warns=0`（`softNotes` 只是中文数词表述差异人工确认；未溯源清单只是提示，不等于失败）。
+
+### Step 10：启动自测与持续迭代
+
+1. 把 `config/local.json` 的 `apiKey` 填好（或使用环境变量 `DEEPSEEK_API_KEY`），启动 `npm start` 或双击 `start.bat`；
+2. 在底部输入框依次输入你的 fixed / project / mix / knowledge 题，观察：
+   - fixed/project/mix：徽标显示题库命中，展示原文，并在下方流式出现「AI 融合版」；
+   - knowledge：徽标显示知识题生成中，最后显示「知识题 · AI 生成」及耗时；
+   - 追问/省略句：题面下方出现「理解为：… · 话题：…」；
+   - 未命中题：用事实材料生成，检查是否遵守诚实边界、没有编造。
+3. 新问法确认命中某题后会自动写入该题 `variants`（≤12 条），下次可 BM25 直中；训练后可在 `data/kb.json` 看到新变体；
+4. 每次会话后查看 `data/sessions/<时间>/transcript.md`：整理新问法→补变体、补充事实→更新 `facts.md` 与题库、对照误识别→更新 `asr-fixes.json`；
+5. 持续保持 `npm run validate` 通过。
+
+---
+
+## 数据结构与 Schema
+
+### `data/kb.json`（version 2）
+
+```json
+{
+  "version": 2,
+  "updatedAt": "2026-12-24T00:00:00.000Z",
+  "items": [ /* 条目数组 */ ]
+}
+```
+
+四类条目的字段：
+
+| 字段 | 适用类型 | 说明 |
+|---|---|---|
+| `id` | 全部 | 唯一 id（如 `fixed-1`、`proj-demo-1`、`mix-demo-1`、`k-demo-1`） |
+| `type` | 全部 | `fixed` / `project` / `mix` / `knowledge` |
+| `question` | 全部 | 题面（面试官最自然的问法） |
+| `variants` | 全部 | 常见口语变体数组；应用学习到的新问法会写回这里 |
+| `tags` | 全部 | 1~3 个短标签 |
+| `answer` | fixed/project/mix | 第一人称口语稿；可直接展示。支持追问折叠行 `- 追问 N：问题 → 加答：回答`；knowledge 必须为空字符串 |
+| `numbersUsed` | project/mix（可选） | 答案中的数字/口径列表，必须逐字出现在 `answer` |
+| `factsRef` | project/mix（可选） | 事实出处数组（如 `projects.md#小节`） |
+| `boundary` | knowledge | 诚实边界（必填） |
+| `outline` | knowledge | 要点提纲（建议必填） |
+| `sourceRef` | knowledge（可选） | 提取来源的 project/mix id 数组 |
+| `source` | 全部 | 来源标记（如 `demo`/`manual`/`generated:project`） |
+| `enabled` | 全部 | 是否启用（默认 true） |
+
+示例条目见 `templates/kb.example.json`（四类各一条虚构示例）。追问格式说明：
+
+```text
+1. 先给结论或总述。
+2. 分点展开……
+- 追问 1：为什么这样做？ → 加答：一句话回答。
+- 追问 2：还有什么方案？ → 加答：另一句回答。
+```
+
+### `data/docs-map.json`
+
+```json
+{
+  "version": 1,
+  "updatedAt": "2026-12-24",
+  "docs": [
+    {
+      "id": "proj-demo",
+      "kind": "project",
+      "title": "项目·示例项目",
+      "file": "data/profile/projects.md",
+      "summary": "关键词、口语说法、关键数字与口径、诚实边界……"
+    }
+  ]
+}
+```
+
+### `data/asr-fixes.json`
+
+```json
+{
+  "fixes": [
+    ["误识别词", "正确词"],
+    ["RAPILL", "RocketMQ"]
+  ]
+}
+```
+
+### `config/local.json`
+
+只放个人配置（其余默认值见「配置说明」）：
+
+```json
+{
+  "llm": {
+    "baseUrl": "https://api.deepseek.com",
+    "apiKey": "sk-你的Key",
+    "model": "deepseek-chat"
+  }
+}
+```
+
+`apiKey` 留空时可用环境变量 `DEEPSEEK_API_KEY`。`config/local.json` 已被 `.gitignore` 忽略，**不要提交**。
+
+---
+
+## 界面操作
+
+| 操作 | 说明 |
+|---|---|
+| 自动提词 | 回环 ASR 切句 → 疑问句启发式触发 → 检索与问答流水线；自动问题与手动问题共用同一管线 |
+| 手动提问 | 底部输入框打字 + 回车；Alt+H 聚焦；也支持点击「相关」候选胶囊直接提问 |
+| 题库 | 顶部「题库」标签：搜索、编辑、启用/停用、新增、删除；改动即时落盘 `data/kb.json` |
+| 热键 | `Alt+Q` 打开/关闭浮窗（应急隐藏）· `Alt+H` 聚焦输入框 · `Alt+P` 暂停/继续收音 |
+| 透明度按钮 ◐ | 每次启动默认 标准 0.68；点击在 标准 0.68 ↔ 不透明 1.0 之间切换（不持久化） |
+| 暂停按钮 ⏸ | 等价 Alt+P（暂停期间丢弃音频块，不识别） |
+| 隐藏按钮 ✕ | 隐藏浮窗（用 Alt+Q 呼出；进程继续运行） |
+| 退出按钮 ⏻ | 退出程序；单实例锁：重复双击 start.bat 只会唤起现有窗口 |
+
+---
+
+## 双路采集与识别增强
+
+- **系统回环**：`getDisplayMedia({ video: true, audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false } })` → 16k 单声道 → 流式 ASR。回环只包含系统播放的声音（会议远端）；请使用扬声器或耳机并确认系统默认输出设备。
+- **麦克风**：`getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } })` → 16k 单声道 → 独立流式 ASR 实例 → 转写标「我：」，写入会话与对话上下文，**不参与提问触发**。`config/local.json` 设 `capture.mic:false` 可关闭。
+- **音频只在内存**：两块音频均不写入磁盘；会话记录只含文本。
+- **叠字去重**：折叠流式模型常见的重复字词（「请请你」「介绍介绍」「消费消费」），保留「说说/讲讲/谢谢」等正常叠词。
+- **同音纠错**：`data/asr-fixes.json` 在字幕、终句与问答文本上做顺序替换。
+- **终句二次解码（SenseVoice）**：静音切句后，用 SenseVoice 离线重识别当前句作为最终文本（带标点，对沙哑/鼻音/快语速更稳）；解码前做峰值归一。日志 `tmp/main.log` 中可见 `final[sensevoice xxxms]` 与 `stream文本` 对照。
+- **说话人区分（可选）**：对整句提声纹 embedding，与已有说话人质心算余弦相似度；≥ `speaker.threshold`（默认 0.55）归为同一人，否则新建说话人（A/B/C…，上限 `speaker.maxSpeakers` 默认 6）；短于 `speaker.minSeconds`（0.8s）或几乎静音的片段不参与聚类；字幕和会话显示「说话人A/B」。
+- **疑问句触发**：基于疑问词/引导语/口语碎片启发式判定；手动输入永远可用作兜底。
+
+---
+
+## 配置说明
+
+`config/local.json` 可覆盖 `src/main/config.js` 的默认值（只写需要覆盖的字段即可）：
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `llm.baseUrl` | `https://api.deepseek.com` | OpenAI 兼容服务地址；可写根域名或 `/v1` 层级；若已以 `/chat/completions` 结尾则直接使用 |
+| `llm.apiKey` | `""` | 大模型 API Key；留空时读取环境变量 `DEEPSEEK_API_KEY` |
+| `llm.model` | `deepseek-chat` | 模型名 |
+| `llm.temperature` | `0.3` | 生成温度 |
+| `llm.maxTokens` | `800` | 生成最大 token |
+| `asr.numThreads` | `4` | ASR/声纹推理线程数（CPU） |
+| `asr.rule1MinTrailingSilence` | `2.4` | 端点检测：静音多久切句（秒） |
+| `asr.rule2MinTrailingSilence` | `1.2` | 端点检测：边说边停的静音阈值 |
+| `asr.rule3MinUtteranceLength` | `20` | 端点检测：最长句长阈值 |
+| `asr.senseVoice` | `true` | 是否启用 SenseVoice 终句二次解码（模型不存在时自动跳过） |
+| `asr.senseVoiceLanguage` | `"zh"` | SenseVoice 语言 |
+| `kb.threshold` | `2.0` | BM25 常规命中分数阈值 |
+| `kb.minCoverage` | `0.4` | 常规命中的查询覆盖率阈值 |
+| `kb.strongThreshold` | `20` | 强匹配分数阈值（容忍口音/错字稀释覆盖率） |
+| `kb.strongMinCoverage` | `0.3` | 强匹配覆盖率阈值 |
+| `kb.confidentScore` | `30` | BM25 分数达到该值（或题面精确包含）视为高置信直中 |
+| `capture.mic` | `true` | 是否同时采集麦克风 |
+| `speaker.enabled` | `true` | 是否启用声纹说话人聚类（模型不存在时自动跳过） |
+| `speaker.threshold` | `0.55` | 同一说话人余弦相似度阈值 |
+| `speaker.minSeconds` | `0.8` | 短于该时长不做声纹判定 |
+| `speaker.maxSpeakers` | `6` | 最大说话人数 |
+| `context.anchorTtlMs` | `240000` | 话题锚点有效期（毫秒，默认 4 分钟） |
+| `hotkeys.toggle` | `"Alt+Q"` | 打开/关闭浮窗 |
+| `hotkeys.ask` | `"Alt+H"` | 聚焦输入框 |
+| `hotkeys.pause` | `"Alt+P"` | 暂停/继续收音 |
+| `paths.modelDir` | `models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20` | 流式模型目录 |
+| `paths.senseVoiceDir` | `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` | SenseVoice 目录 |
+| `paths.speakerModel` | `models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` | 声纹模型文件 |
+| `paths.kbFile` / `factsFile` / `docMapFile` / `sessionsDir` | `data/kb.json` / `data/facts.md` / `data/docs-map.json` / `data/sessions` | 数据路径 |
+
+---
+
+## 目录结构
+
+```
+interview-copilot/
+├─ README.md                 # 本文件
+├─ DESIGN.md                 # 架构、边界、红线与数据流
+├─ LICENSE                   # MIT
+├─ package.json
+├─ start.bat                 # Windows 启动脚本
+├─ config/
+│  └─ local.example.json     # 配置模板（local.json 运行时生成，已被忽略）
+├─ data/
+│  └─ README.md              # 运行时数据说明（个人数据文件不入库）
+├─ templates/                # 虚构示例/模板，npm run init-data 复制到 data/ 与 config/
+│  ├─ kb.example.json
+│  ├─ facts.example.md
+│  ├─ docs-map.example.json
+│  ├─ asr-fixes.example.json
+│  └─ profile/{resume,self-intro,projects}.example.md
+├─ prompts/                  # 从个人资料生成 facts / docs-map / 四类题库 / 纠错词典的提示词
+│  ├─ 01-profile-to-facts.md
+│  ├─ 02-docs-map.md
+│  ├─ 03-kb-fixed.md
+│  ├─ 04-kb-project.md
+│  ├─ 05-kb-mix.md
+│  ├─ 06-kb-knowledge.md
+│  └─ 07-asr-fixes.md
+├─ scripts/
+│  ├─ init-data.js           # 模板 → 运行时数据（已存在默认跳过，--force 覆盖）
+│  ├─ merge-kb.js            # 合并生成题库到 data/kb.json（按 id 更新，保留已有 variants）
+│  ├─ add-knowledge.js       # 用 data/kb-knowledge.json 整体替换 knowledge 条目
+│  ├─ validate-kb.js         # 题库校验
+│  └─ clean-kb-notes.js      # 清理答案里的内部备注与问答脚手架
+├─ src/
+│  ├─ main/                  # 主进程（main/config/kb/qa/asr/asr-text/question-detect/speaker/sessions/llm/prompts）
+│  ├─ preload/preload.js
+│  └─ renderer/              # overlay.html/css/js + capture.js
+├─ spikes/                   # 开发尖峰脚本（回环采集/流式 ASR 自检，可选）
+└─ models/                   # 自行下载的模型（忽略）
+```
+
+---
+
+## 联调、自检与故障排查
+
+### 无麦克风/无会议联调
+
+用本机 TTS 产生的 16k 单声道 WAV 模拟「会议远端声音」，走完整链路：
+
+```powershell
+$env:CP_FEED_WAV = "tmp\test-speech.wav"
+$env:CP_AUTO_QUIT_MS = "24000"
+.\node_modules\electron\dist\electron.exe .
+```
+
+日志写入 `tmp/main.log`，可观察 ASR 终句、SenseVoice 耗时、说话人标签、QA 路由与耗时。`spikes/asr-streaming-test.js` 可单独验证流式模型。
+
+### 常见问题
+
+| 现象 | 排查 |
+|---|---|
+| 启动白屏/报错找不到模型 | 确认 `models/` 下路径与必需文件齐全；查看 `tmp/main.log`；目录名需与 `config.js` 默认一致 |
+| 抓音失败（`capture failed`） | 确认系统有默认播放设备且正在播放声音；Windows 音频权限；某些虚拟机/远程桌面无回环设备 |
+| 热键无效 | 被其他软件占用时换 `config/local.json` 的 `hotkeys`；确认没有残留旧进程占用单实例（退出按钮 ⏻ 退出） |
+| 没有自动提问/漏触发 | 语音转写有误或句式不在启发式规则内，用底部输入框手动提问兜底 |
+| 始终未命中题库 | 确认 `data/kb.json` 已有数据并启用；用底部输入框输入题面确认 BM25 命中；新问法可手动补 `variants` |
+| AI 一直失败 | 检查 `config/local.json` 的 `apiKey`/`baseUrl`/`model`；网络与余额；`tmp/main.log` 中 LLM 错误码 |
+| 麦克风未被采集 | 检查系统麦克风权限、是否被占用；`config/local.json` 的 `capture.mic` 是否为 true |
+| 说话人总是 A/B 混杂或重复 | 调整 `speaker.threshold`（0.5~0.65）；`speaker.enabled:false` 可关闭 |
+| 识别同音错字多 | 往 `data/asr-fixes.json` 加词对；确认 SenseVoice 模型已下载且 `asr.senseVoice` 为 true |
+| 题库校验报错 | 按 `node scripts/validate-kb.js` 的 ERRORS 修复字段/数字/类型；`knowledge` 类 `answer` 必须为空且要有 `boundary` |
+| 合并后变体丢失 | 使用 `scripts/merge-kb.js` 合并会自动保留已有 `variants`；不要手工整文件覆盖正在使用的 `kb.json` |
+
+---
+
+## 隐私边界与已知限制
+
+**不会离开本机**：两路音频（仅内存）、模型、会话记录、个人资料底稿、`config/local.json`。
+
+**会发往你配置的 LLM 服务**：问题文本、`data/facts.md`、命中题库的答案或 knowledge 提纲、文档地图摘要、最近对话文本，以及请求头中的 API Key。
+
+**请注意**：
+
+- 不要把手机号、邮箱、身份证号、客户机密、内部代码路径等不希望外发的内容写进 `facts.md`、题库答案或 `docs-map.json` 的 summary；
+- 若希望完全本地推理，可将 `llm.baseUrl` 指向本机 OpenAI 兼容服务（如本地部署的模型），但生成质量与延迟取决于本地模型能力；
+- 内容保护（`WDA_EXCLUDEFROMCAPTURE`）与回环采集受 Windows 版本、驱动与会议软件共享方式影响，属尽力而为；请务必先用 Alt+Q 演练应急隐藏；
+- 本地流式小模型对专业术语、口音、沙哑嗓音有误差；已做去重、纠错与二次解码，但关键问题仍建议用手动输入核对；
+- 自动提问是启发式，可能误触发/漏触发；
+- 声纹只给匿名标签，不支持重叠说话，音色相近可能合并；
+- LLM 生成内容需使用者自行判断与把关；事实诚实依赖你自己维护的 `facts.md` 与题库准确性。
+
+---
+
+## 参考与许可证
+
+- 本项目采用 [MIT License](./LICENSE)。
+- 感谢开源社区在面试提词/实时转写方向的探索，设计参考见 [DESIGN.md](./DESIGN.md) 第 9 节；未复制 GPL 项目代码。
+- 依赖与模型：`electron`（MIT）、`sherpa-onnx-node`（Apache-2.0 及其依赖许可证）、zipformer/SenseVoice/Campplus 模型（各自发布方许可）；模型文件请从官方渠道下载并遵守其许可。

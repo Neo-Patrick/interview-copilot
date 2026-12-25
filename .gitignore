@@ -1,0 +1,22 @@
+node_modules/
+models/
+fallback/
+tmp/
+*.log
+
+# 本地配置（含 API Key）
+config/local.json
+
+# 运行时个人数据：不入库，请用 npm run init-data 从 templates/ 生成示例，或按 README 生成自己的数据
+data/kb.json
+data/facts.md
+data/docs-map.json
+data/asr-fixes.json
+data/profile/*
+data/kb-*.json
+data/kb-archive/
+data/sessions/
+data/sim-tests/
+
+.DS_Store
+Thumbs.db

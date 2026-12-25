@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>提词助手</title>
+  <link rel="stylesheet" href="./overlay.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="titlebar">
+      <div class="brand"><span class="dot" id="dot"></span><span>提词助手</span></div>
+      <div class="tabs">
+        <button id="tab-ask" class="tab active">提词</button>
+        <button id="tab-kb" class="tab">题库</button>
+      </div>
+      <div class="win-btns">
+        <button id="btn-opacity" title="切换背景透明度">◐</button>
+        <button id="btn-pause" title="暂停/继续收音 (Alt+P)">⏸</button>
+        <button id="btn-hide" title="隐藏窗口 (Alt+Q 呼出/关闭)">✕</button>
+        <button id="btn-quit" title="退出程序">⏻</button>
+      </div>
+    </header>
+
+    <main id="view-ask">
+      <section id="transcript">
+        <div id="hist"></div>
+        <div id="live"><span class="who">面试官</span><span id="live-text">等待收音…</span></div>
+      </section>
+      <section id="qa">
+        <div id="qa-empty">题库命中即显示原文；未命中自动 AI 生成（也可下方手动输入）</div>
+        <div id="qa-body" class="hidden">
+          <div class="meta"><span id="badge" class="badge">—</span><span id="qtime" class="dim"></span></div>
+          <div id="question" class="q">—</div>
+          <div id="resolved-line" class="resolved hidden"></div>
+          <div id="answer" class="a"></div>
+          <div id="fusion-wrap" class="hidden">
+            <div class="meta"><span id="fusion-badge" class="badge llm">AI 融合版</span><span id="fusion-time" class="dim"></span></div>
+            <div id="fusion-answer" class="a fusion"></div>
+          </div>
+          <div id="cands" class="cands"></div>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-kb" class="hidden">
+      <div class="kb-toolbar">
+        <input id="kb-search" placeholder="搜索题目 / 标签…" />
+        <button id="kb-new">＋新增</button>
+        <button id="kb-reload" title="重新从磁盘加载">↻</button>
+      </div>
+      <div id="kb-list"></div>
+    </main>
+
+    <footer id="inputbar">
+      <input id="ask-input" placeholder="手动输入问题，回车提问（Alt+H 聚焦）" />
+      <button id="ask-btn">提问</button>
+    </footer>
+    <div id="statusbar"><span id="stat-left">…</span><span id="stat-right"></span></div>
+  </div>
+  <script src="./overlay.js"></script>
+  <script src="./capture.js"></script>
+</body>
+</html>

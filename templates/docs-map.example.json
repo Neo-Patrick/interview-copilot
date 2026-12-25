@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-24",
+  "comment": "文档地图示例：每个锚点 = id | title | summary，完整内容见 file。summary 覆盖该块的关键词、数字与边界，便于模型定位当前话题。",
+  "docs": [
+    {
+      "id": "resume",
+      "kind": "resume",
+      "title": "主简历（示例）",
+      "file": "data/profile/resume.md",
+      "summary": "示例候选人，Java 后端 5 年；示例公司订单服务、消息通知模块；擅长接口性能优化与消息幂等；诚实边界是高并发限流无实战"
+    },
+    {
+      "id": "self-intro",
+      "kind": "self-intro",
+      "title": "自我介绍（示例）",
+      "file": "data/profile/self-intro.md",
+      "summary": "示例候选人 2 分钟自我介绍：5 年 Java 后端，订单服务重构把耗时从 800 毫秒降到 300 毫秒以内；消息通知模块做过去重；无大流量高并发实战"
+    },
+    {
+      "id": "proj-demo",
+      "kind": "project",
+      "title": "项目·订单服务重构（示例）",
+      "file": "data/profile/projects.md",
+      "summary": "订单服务重构：查询与写入链路拆分、缓存、异步消息；平均耗时 800 毫秒降到 300 毫秒以内，降低约 60%；消费端按消息 ID 查 Redis 去重；边界：高并发限流仅概念"
+    },
+    {
+      "id": "mq-basics",
+      "kind": "topic",
+      "title": "专题·消息队列与幂等（示例）",
+      "file": "data/profile/projects.md",
+      "summary": "至少一次投递、重复消费来源；数据库唯一键、Redis 去重、状态机校验；结合示例项目做法；无大流量实战"
+    }
+  ]
+}

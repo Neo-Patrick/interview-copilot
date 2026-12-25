@@ -1,0 +1,293 @@
+const { app, BrowserWindow, desktopCapturer, ipcMain, globalShortcut, screen, Menu, session: electronSession } = require('electron');
+const path = require('path');
+const fs = require('fs');
+
+const config = require('./config');
+const { KB } = require('./kb');
+const { AsrEngine } = require('./asr');
+const { SpeakerTracker } = require('./speaker');
+const { dedupeAsrText, applyAsrFixes } = require('./asr-text');
+const { looksLikeQuestion } = require('./question-detect');
+const { QA } = require('./qa');
+const { Session } = require('./sessions');
+
+const ROOT = config.ROOT;
+const cfg = config.load();
+
+const LOG_FILE = path.join(ROOT, 'tmp', 'main.log');
+function dlog(...args) {
+  const line = `[${new Date().toISOString()}] ` + args.map((a) => (typeof a === 'string' ? a : (() => { try { return JSON.stringify(a); } catch { return String(a); } })())).join(' ');
+  try { fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true }); fs.appendFileSync(LOG_FILE, line + '\n'); } catch {}
+  console.log(line);
+}
+
+let win = null;
+let paused = false;
+let asrErrLogged = false;
+
+let session = null;
+let kb = null;
+let qa = null;
+let asr = null;
+let micAsr = null;
+let micErrLogged = false;
+let speakerTracker = null;
+let lastAuto = { text: '', at: 0 };
+
+function send(ch, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(ch, payload);
+}
+
+function isRecentDup(text) {
+  const norm = text.replace(/\s+/g, '');
+  if (lastAuto.text === norm && Date.now() - lastAuto.at < 30000) return true;
+  lastAuto = { text: norm, at: Date.now() };
+  return false;
+}
+
+function onMicAudio(f32) {
+  if (!micAsr) return;
+  try {
+    const r = micAsr.feed(f32);
+    if (r.final) {
+      const cleaned = applyAsrFixes(dedupeAsrText(r.final));
+      dlog('[asr:mic] final:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '');
+      send('asr:final', { text: cleaned, speaker: null, role: 'candidate' });
+      session.addUtterance(cleaned, null, 'candidate');
+      qa.addTranscript(cleaned, 'candidate');
+    }
+  } catch (e) {
+    if (!micErrLogged) {
+      micErrLogged = true;
+      dlog('[asr:mic] ERROR', e && e.stack || String(e));
+    }
+  }
+}
+
+function onAudio(f32, source) {
+  if (!f32 || !f32.length) return;
+  if (source === 'mic') { onMicAudio(f32); return; }
+  try {
+    const r = asr.feed(f32);
+    if (r.partial !== undefined) send('asr:partial', { text: applyAsrFixes(dedupeAsrText(r.partial)) });
+    if (r.final) {
+      const cleaned = applyAsrFixes(dedupeAsrText(r.final));
+      let spk = null;
+      let spkSim = null;
+      const textCore = cleaned.replace(/[，。？！,.?!、\s]/g, '');
+      if (r.uttSamples && speakerTracker && textCore.length >= 4) {
+        const sres = speakerTracker.assign(r.uttSamples);
+        if (sres) { spk = sres.label; spkSim = sres.sim; }
+      }
+      dlog('[asr] final[' + (r.finalSrc || 'stream') + (r.offlineMs ? ' ' + r.offlineMs + 'ms' : '') + ']:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', spk ? ('| 说话人' + spk + (spkSim != null ? ' sim=' + spkSim.toFixed(2) : '')) : '');
+      if (r.finalSrc === 'sensevoice' && r.streamFinal && r.streamFinal !== r.final) dlog('[asr]   stream文本:', r.streamFinal);
+      send('asr:final', { text: cleaned, speaker: spk, role: 'interviewer' });
+      session.addUtterance(cleaned, spk, 'interviewer');
+      qa.addTranscript(cleaned, 'interviewer');
+      // 疑问判定同时看原始文本与去重文本，避免「说说」类触发词被折叠后漏检
+      if ((looksLikeQuestion(r.final) || looksLikeQuestion(cleaned)) && !isRecentDup(cleaned)) {
+        dlog('[qa] auto-question:', cleaned);
+        qa.ask(cleaned, 'auto');
+      } else {
+        send('asr:no-question', { text: cleaned });
+      }
+    }
+  } catch (e) {
+    if (!asrErrLogged) {
+      asrErrLogged = true;
+      dlog('[asr] ERROR', e && e.stack || String(e));
+      console.error('[asr] error:', e && e.stack || e);
+      send('asr:error', { message: String(e && e.message || e) });
+    }
+  }
+}
+
+function createWindow() {
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = Math.min(540, area.width - 48);
+  const height = Math.min(740, area.height - 48);
+  win = new BrowserWindow({
+    width,
+    height,
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2),
+    minWidth: 360,
+    minHeight: 320,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: true,
+    hasShadow: false,
+    title: '提词助手',
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setContentProtection(true);
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'overlay.html'));
+  win.on('closed', () => { win = null; });
+}
+
+function registerHotkeys() {
+  const hk = cfg.hotkeys || {};
+  const reg = (accel, fn) => {
+    try {
+      const ok = globalShortcut.register(accel, fn);
+      if (!ok) console.error('[hotkey] register failed:', accel);
+    } catch (e) { console.error('[hotkey] error', accel, e.message); }
+  };
+  reg(hk.toggle || 'Alt+Q', () => {
+    if (!win) return;
+    if (win.isVisible()) win.hide();
+    else { win.show(); win.focus(); }
+  });
+  reg(hk.ask || 'Alt+H', () => {
+    if (!win) return;
+    win.show(); win.focus();
+    send('ui:focus-input');
+  });
+  reg(hk.pause || 'Alt+P', () => {
+    paused = !paused;
+    send('asr:state', { paused });
+  });
+}
+
+// 仅用于联调：CP_FEED_WAV=path 时按实时节奏喂 wav，替代回环音频
+function startDevFeed() {
+  const wav = process.env.CP_FEED_WAV;
+  if (!wav) return;
+  try {
+    const samples = asr.readWav16k(wav);
+    const tail = new Float32Array(Math.round(2.0 * 16000));
+    const all = new Float32Array(samples.length + tail.length);
+    all.set(samples, 0);
+    all.set(tail, samples.length);
+    const chunk = 3200;
+    let off = 0;
+    dlog('[dev-feed] start', wav, 'dur(s)=', (samples.length / 16000).toFixed(1));
+    const timer = setInterval(() => {
+      if (off >= all.length) { clearInterval(timer); dlog('[dev-feed] done'); return; }
+      const piece = all.subarray(off, Math.min(off + chunk, all.length));
+      off += chunk;
+      onAudio(new Float32Array(piece));
+    }, 200);
+  } catch (e) {
+    dlog('[dev-feed] ERROR', e && e.stack || String(e));
+  }
+}
+
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win) { if (!win.isVisible()) win.show(); win.focus(); }
+  });
+
+app.whenReady().then(() => {
+  config.writeTemplateIfMissing();
+  kb = new KB(path.join(ROOT, cfg.paths.kbFile));
+  session = new Session(path.join(ROOT, cfg.paths.sessionsDir));
+  asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), path.join(ROOT, cfg.paths.senseVoiceDir || 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'));
+  micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), '', { disableOffline: true });
+  speakerTracker = new SpeakerTracker(cfg, path.join(ROOT, cfg.paths.speakerModel || 'models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'));
+  setTimeout(() => {
+    try {
+      const ok = asr.hasOffline();
+      dlog('[asr] senseVoice=', ok, asr.offlineInitMs ? asr.offlineInitMs + 'ms' : '', asr.offlineErr || '');
+      const spOk = speakerTracker.available();
+      dlog('[speaker] model=', spOk, speakerTracker.initMs ? speakerTracker.initMs + 'ms' : '', speakerTracker.err || '');
+      try { micAsr.init(); dlog('[asr] mic engine ready', micAsr.initMs + 'ms'); } catch (e) { dlog('[asr] mic engine error', String(e && e.message || e)); }
+    } catch (e) { dlog('[asr] senseVoice init error', String(e && e.message || e)); }
+  }, 300);
+  qa = new QA({ cfg, kb, session, factsPath: path.join(ROOT, cfg.paths.factsFile) });
+  qa.setEmitter((ch, payload) => {
+    if (ch !== 'qa:llm-delta' && ch !== 'qa:fusion-delta') {
+      const brief = { id: payload.id };
+      if (payload.item) brief.item = payload.item.id;
+      if (payload.kbId) brief.kbId = payload.kbId;
+      if (payload.score !== undefined) brief.score = payload.score;
+      if (payload.ms !== undefined) brief.ms = payload.ms;
+      if (payload.reason) brief.reason = payload.reason;
+      if (payload.error) brief.error = payload.error;
+      if (payload.trigger) brief.trigger = payload.trigger;
+      if (payload.via) brief.via = payload.via;
+      if (payload.analysis) brief.conf = payload.analysis.confidence;
+      if (payload.addedVariant !== undefined) brief.addedVariant = payload.addedVariant;
+      if (payload.resolved) brief.resolved = String(payload.resolved).slice(0, 50);
+      if (payload.anchor) brief.anchor = payload.anchor;
+      if (payload.followup !== undefined) brief.followup = payload.followup;
+      dlog('[emit]', ch, brief);
+    }
+    send(ch, payload);
+  });
+
+  // 系统内录：getDisplayMedia → loopback 音频
+  // 允许麦克风/回环/媒体权限（本机个人工具）
+  const ALLOW_PERMS = new Set(['media', 'audioCapture', 'videoCapture', 'display-capture', 'displayCapture', 'speaker-selection']);
+  electronSession.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
+    callback(ALLOW_PERMS.has(permission));
+  });
+  electronSession.defaultSession.setPermissionCheckHandler((wc, permission) => ALLOW_PERMS.has(permission));
+  electronSession.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      callback({ video: sources[0], audio: 'loopback' });
+    } catch (e) {
+      console.error('[capture] handler error', e.message);
+      callback({});
+    }
+  });
+
+  ipcMain.on('audio:chunk', (_e, f32, source) => { if (!paused) onAudio(f32, source || 'loop'); });
+  ipcMain.on('toggle-pause', () => { paused = !paused; send('asr:state', { paused }); });
+  ipcMain.on('window:hide', () => { if (win) win.hide(); });
+  ipcMain.on('app:quit', () => app.quit());
+  ipcMain.on('audio:status', (_e, s) => dlog('[capture]', s));
+  ipcMain.on('qa:ask', (_e, { text, trigger }) => { qa.ask(text, trigger || 'manual'); });
+  ipcMain.handle('kb:list', () => kb.list());
+  ipcMain.handle('kb:save', (_e, item) => kb.upsert(item));
+  ipcMain.handle('kb:delete', (_e, id) => kb.remove(id));
+  ipcMain.handle('kb:reload', () => { kb.load(); return kb.items.length; });
+  ipcMain.handle('app:get-state', () => ({
+    kbTotal: kb.items.length,
+    kbEnabled: kb.items.filter((i) => i.enabled !== false).length,
+    llmConfigured: !!(cfg.llm && cfg.llm.apiKey),
+    llmModel: cfg.llm && cfg.llm.model,
+    llmBaseUrl: cfg.llm && cfg.llm.baseUrl,
+    hotkeys: cfg.hotkeys,
+    sessionDir: path.relative(ROOT, session.dir),
+    factsLen: (() => { try { return fs.readFileSync(path.join(ROOT, cfg.paths.factsFile), 'utf8').length; } catch { return 0; } })(),
+    asrModel: path.basename(cfg.paths.modelDir),
+    asrSecondPass: asr.hasOffline(),
+    speakerEnabled: speakerTracker ? speakerTracker.available() : false,
+    micEnabled: cfg.capture ? cfg.capture.mic !== false : true,
+    devFeed: !!process.env.CP_FEED_WAV,
+  }));
+
+  Menu.setApplicationMenu(null);
+  createWindow();
+  dlog('[app] window created, llmConfigured=', !!cfg.llm.apiKey, 'kb=', kb.items.length, 'feed=', process.env.CP_FEED_WAV || '');
+  registerHotkeys();
+  if (process.env.CP_AUTO_QUIT_MS) setTimeout(() => app.quit(), Number(process.env.CP_AUTO_QUIT_MS));
+  win.webContents.once('did-finish-load', () => {
+    dlog('[app] renderer loaded');
+    setTimeout(startDevFeed, 1200);
+  });
+
+  app.on('window-all-closed', () => { app.quit(); });
+});
+}
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+});
