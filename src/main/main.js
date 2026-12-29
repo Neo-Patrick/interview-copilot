@@ -1,4 +1,4 @@
-const { app, BrowserWindow, desktopCapturer, ipcMain, globalShortcut, screen, Menu, session: electronSession } = require('electron');
+const { app, BrowserWindow, desktopCapturer, ipcMain, globalShortcut, screen, Menu, dialog, shell, session: electronSession } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -9,7 +9,7 @@ const { SpeakerTracker } = require('./speaker');
 const { dedupeAsrText, applyAsrFixes } = require('./asr-text');
 const { looksLikeQuestion } = require('./question-detect');
 const { QA } = require('./qa');
-const { Session } = require('./sessions');
+const { Session, sessionToMarkdown, listHistorySessions, readHistorySession } = require('./sessions');
 const { CloudAsr } = require('./asr-cloud');
 
 const ROOT = config.ROOT;
@@ -23,7 +23,9 @@ function dlog(...args) {
 }
 
 let win = null;
-let paused = !process.env.CP_FEED_WAV; // 默认启动即暂停（不连云端、不处理音频）；CP_FEED_WAV 联调时自动开始
+const DEV_FEED = !!process.env.CP_FEED_WAV;
+let started = DEV_FEED;    // 面试是否已开始（准备页为 false；联调 WAV 模式自动开始）
+let paused = !DEV_FEED;    // 未开始/暂停时不处理音频、不连接云端
 let asrErrLogged = false;
 
 let session = null;
@@ -85,7 +87,7 @@ function handleInterviewerFinal(rawText, opts) {
   opts = opts || {};
   const source = opts.source || 'local';
   const cleaned = opts.cleaned !== undefined ? opts.cleaned : normalizeAsrText(rawText);
-  if (!cleaned) return false;
+  if (!cleaned || !session) return false;
   const norm = cleaned.replace(/\s+/g, '');
   if (norm && lastFinalGuard.norm === norm && Date.now() - lastFinalGuard.at < 4000) {
     dlog('[asr] skip duplicate final(' + source + '):', cleaned);
@@ -243,7 +245,7 @@ function setupCloudAsr() {
   });
   if (cc.enabled && !cloudUsable) dlog('[asr:cloud] enabled=true but apiKey is empty; using local ASR');
   dlog('[asr:cloud] enabled=', !!cc.enabled, 'usable=', cloudUsable, 'model=', cc.model || '', 'contextChars=', contextText.length);
-  if (cc.enabled && !paused) cloudAsr.start();
+  if (cc.enabled && started && !paused) cloudAsr.start();
   notifyEngine(paused ? 'paused' : '');
 }
 
@@ -275,6 +277,7 @@ function onMicAudio(f32) {
         dlog('[asr:mic] drop final(' + drop + '):', r.final, rmsStr);
         return;
       }
+      if (!session) return;
       dlog('[asr:mic] final:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', rmsStr);
       send('asr:final', { text: cleaned, speaker: null, role: 'candidate' });
       session.addUtterance(cleaned, null, 'candidate');
@@ -402,16 +405,85 @@ function registerHotkeys() {
     else { win.show(); win.focus(); }
   });
   reg(hk.ask || 'Alt+H', () => {
-    if (!win) return;
+    if (!started || !win) return;
     win.show(); win.focus();
     send('ui:focus-input');
   });
   reg(hk.pause || 'Alt+P', () => {
+    if (!started) return;
     setPaused(!paused);
   });
 }
 
+function discardPendingLocalFinal(reason) {
+  if (!pendingLocalFinal) return;
+  const p = pendingLocalFinal;
+  pendingLocalFinal = null;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  if (!p.emitted) dlog('[asr:cloud] drop held local final (' + (reason || 'ended') + '):', p.cleaned.slice(0, 60));
+}
+
+function resetInterviewRuntime(tag) {
+  discardPendingLocalFinal(tag || 'reset');
+  try { if (asr) asr.reset(); } catch {}
+  try { if (micAsr) micAsr.reset(); } catch {}
+  try { if (speakerTracker) speakerTracker.reset(); } catch {}
+  localSpeechActive = false;
+  cloudSuppressUntilSpeech = false;
+  cloudIgnoreFinalUntil = 0;
+  cloudLocalSuppressUntil = 0;
+  lastCloudActivityAt = 0;
+  lastAuto = { text: '', at: 0 };
+  lastFinalGuard = { norm: '', at: 0 };
+  lastLocalSpeaker = { label: null, sim: null, at: 0 };
+  asrErrLogged = false;
+  micErrLogged = false;
+}
+
+function startInterview(reason) {
+  if (started) {
+    if (paused) setPaused(false);
+    return { started, paused };
+  }
+  started = true;
+  resetInterviewRuntime('start');
+  session = new Session(path.join(ROOT, cfg.paths.sessionsDir));
+  if (qa) qa.resetForSession(session);
+  paused = true;
+  dlog('[interview] start session=', path.basename(session.dir), 'reason=', reason || 'button');
+  setPaused(false);
+  return { started, paused };
+}
+
+function endInterview() {
+  if (!started) return { started, paused };
+  dlog('[interview] end session=', session ? path.basename(session.dir) : '');
+  started = false;
+  paused = true;
+  discardPendingLocalFinal('interview ended');
+  if (cloudAsr) cloudAsr.stop();
+  cloudReady = false;
+  cloudActive = false;
+  cloudSuppressUntilSpeech = false;
+  localSpeechActive = false;
+  if (qa) qa.endSession();
+  if (session) {
+    try { session.finish(); } catch (e) { dlog('[interview] finish session error:', String(e && e.message || e)); }
+  }
+  try { if (asr) asr.reset(); } catch {}
+  try { if (micAsr) micAsr.reset(); } catch {}
+  try { if (speakerTracker) speakerTracker.reset(); } catch {}
+  lastAuto = { text: '', at: 0 };
+  lastFinalGuard = { norm: '', at: 0 };
+  lastLocalSpeaker = { label: null, sim: null, at: 0 };
+  notifyEngine('paused');
+  send('asr:state', { started, paused });
+  send('history:changed', { reason: 'end' });
+  return { started, paused };
+}
+
 function setPaused(next) {
+  if (!started) return;
   paused = !!next;
   if (paused) {
     flushPendingLocalFinal('paused');
@@ -425,27 +497,26 @@ function setPaused(next) {
     if (cloudUsable && cloudAsr) cloudAsr.start();
     notifyEngine(cloudUsable ? '本地兜底:连接中' : '本地');
   }
-  send('asr:state', { paused });
+  send('asr:state', { started, paused });
 }
 
 // 仅用于联调：CP_FEED_WAV=path 时按实时节奏喂 wav，替代回环音频
 function startDevFeed() {
-  const wav = process.env.CP_FEED_WAV;
-  if (!wav) return;
+  if (!DEV_FEED) return;
   try {
-    const samples = asr.readWav16k(wav);
+    const samples = asr.readWav16k(process.env.CP_FEED_WAV);
     const tail = new Float32Array(Math.round(2.0 * 16000));
     const all = new Float32Array(samples.length + tail.length);
     all.set(samples, 0);
     all.set(tail, samples.length);
     const chunk = 3200;
     let off = 0;
-    dlog('[dev-feed] start', wav, 'dur(s)=', (samples.length / 16000).toFixed(1));
+    dlog('[dev-feed] start', process.env.CP_FEED_WAV, 'dur(s)=', (samples.length / 16000).toFixed(1));
     const timer = setInterval(() => {
       if (off >= all.length) { clearInterval(timer); dlog('[dev-feed] done'); return; }
       const piece = all.subarray(off, Math.min(off + chunk, all.length));
       off += chunk;
-      onAudio(new Float32Array(piece));
+      if (started && !paused) onAudio(new Float32Array(piece));
     }, 200);
   } catch (e) {
     dlog('[dev-feed] ERROR', e && e.stack || String(e));
@@ -463,7 +534,7 @@ if (!gotSingleLock) {
 app.whenReady().then(() => {
   config.writeTemplateIfMissing();
   kb = new KB(path.join(ROOT, cfg.paths.kbFile));
-  session = new Session(path.join(ROOT, cfg.paths.sessionsDir));
+  session = started ? new Session(path.join(ROOT, cfg.paths.sessionsDir)) : null;
   const svDir = path.join(ROOT, cfg.paths.senseVoiceDir || 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17');
   asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir);
   micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir);
@@ -520,16 +591,77 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.on('audio:chunk', (_e, f32, source) => { if (!paused) onAudio(f32, source || 'loop'); });
-  ipcMain.on('toggle-pause', () => { setPaused(!paused); });
+  ipcMain.on('audio:chunk', (_e, f32, source) => { if (started && !paused) onAudio(f32, source || 'loop'); });
+  ipcMain.on('toggle-pause', () => { if (started) setPaused(!paused); });
+  ipcMain.handle('interview:start', () => startInterview('button'));
+  ipcMain.handle('interview:end', () => endInterview());
   ipcMain.on('window:hide', () => { if (win) win.hide(); });
   ipcMain.on('app:quit', () => app.quit());
   ipcMain.on('audio:status', (_e, s) => dlog('[capture]', s));
-  ipcMain.on('qa:ask', (_e, { text, trigger }) => { qa.ask(text, trigger || 'manual'); });
+  ipcMain.on('qa:ask', (_e, { text, trigger }) => { if (started) qa.ask(text, trigger || 'manual'); });
   ipcMain.handle('kb:list', () => kb.list());
   ipcMain.handle('kb:save', (_e, item) => kb.upsert(item));
   ipcMain.handle('kb:delete', (_e, id) => kb.remove(id));
   ipcMain.handle('kb:reload', () => { kb.load(); return kb.items.length; });
+  const sessionsRoot = () => path.join(ROOT, cfg.paths.sessionsDir);
+  const activeSessionDir = () => (started && session ? session.dir : null);
+  ipcMain.handle('history:list', () => {
+    try {
+      const items = listHistorySessions(sessionsRoot(), { activeDir: activeSessionDir() });
+      return { ok: true, items };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message || e), items: [] };
+    }
+  });
+  ipcMain.handle('history:get', (_e, id) => {
+    try {
+      const r = readHistorySession(sessionsRoot(), id);
+      const active = activeSessionDir();
+      if (active && path.resolve(r.dir) === path.resolve(active)) return { ok: false, error: '当前面试进行中，结束后才能查看' };
+      return { ok: true, id: r.id, data: r.data };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message || e) };
+    }
+  });
+  ipcMain.handle('history:delete', async (_e, id) => {
+    try {
+      const r = readHistorySession(sessionsRoot(), id);
+      const active = activeSessionDir();
+      if (active && path.resolve(r.dir) === path.resolve(active)) return { ok: false, error: '当前面试进行中，不能删除' };
+      if (path.dirname(path.resolve(r.dir)) !== path.resolve(sessionsRoot())) return { ok: false, error: '非法记录路径' };
+      await shell.trashItem(r.dir);
+      dlog('[history] deleted (trash):', r.id);
+      send('history:changed', { reason: 'delete' });
+      return { ok: true, id: r.id };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message || e) };
+    }
+  });
+  ipcMain.handle('history:export', async (_e, { id, format }) => {
+    try {
+      const r = readHistorySession(sessionsRoot(), id);
+      const active = activeSessionDir();
+      if (active && path.resolve(r.dir) === path.resolve(active)) return { ok: false, error: '当前面试进行中，结束后才能导出' };
+      const fmt = format === 'json' ? 'json' : 'md';
+      const namePart = String(r.id || 'session').replace(/[\\/:*?"<>|]/g, '_');
+      const baseName = `面试记录_${namePart}`;
+      const defaultPath = path.join(app.getPath('documents'), baseName + (fmt === 'json' ? '.json' : '.md'));
+      const content = fmt === 'json' ? JSON.stringify(r.data, null, 2) : sessionToMarkdown(r.id, r.data);
+      const { canceled, filePath } = await dialog.showSaveDialog(win, {
+        title: fmt === 'json' ? '导出面试记录 JSON' : '导出面试记录 Markdown',
+        defaultPath,
+        filters: fmt === 'json'
+          ? [{ name: 'JSON', extensions: ['json'] }]
+          : [{ name: 'Markdown', extensions: ['md'] }],
+      });
+      if (canceled || !filePath) return { ok: true, canceled: true };
+      await fs.promises.writeFile(filePath, content, 'utf8');
+      dlog('[history] exported', fmt, r.id, '->', path.basename(filePath));
+      return { ok: true, canceled: false, path: filePath };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message || e) };
+    }
+  });
   ipcMain.handle('app:get-state', () => ({
     kbTotal: kb.items.length,
     kbEnabled: kb.items.filter((i) => i.enabled !== false).length,
@@ -537,25 +669,26 @@ app.whenReady().then(() => {
     llmModel: cfg.llm && cfg.llm.model,
     llmBaseUrl: cfg.llm && cfg.llm.baseUrl,
     hotkeys: cfg.hotkeys,
-    sessionDir: path.relative(ROOT, session.dir),
+    sessionDir: session ? path.relative(ROOT, session.dir) : '',
     factsLen: (() => { try { return fs.readFileSync(path.join(ROOT, cfg.paths.factsFile), 'utf8').length; } catch { return 0; } })(),
     asrModel: path.basename(cfg.paths.modelDir),
     asrSecondPass: asr.hasOffline(),
     asrEngine: { mode: cloudActive ? 'cloud' : 'local', cloudEnabled: cloudUsable, detail: cloudDetail },
     speakerEnabled: speakerTracker ? speakerTracker.available() : false,
     micEnabled: cfg.capture ? cfg.capture.mic !== false : true,
+    started,
     paused,
-    devFeed: !!process.env.CP_FEED_WAV,
+    devFeed: DEV_FEED,
   }));
 
   Menu.setApplicationMenu(null);
   createWindow();
-  dlog('[app] window created, llmConfigured=', !!cfg.llm.apiKey, 'kb=', kb.items.length, 'paused=', paused, 'feed=', process.env.CP_FEED_WAV || '');
+  dlog('[app] window created, llmConfigured=', !!cfg.llm.apiKey, 'kb=', kb.items.length, 'started=', started, 'paused=', paused, 'feed=', process.env.CP_FEED_WAV || '');
   registerHotkeys();
   if (process.env.CP_AUTO_QUIT_MS) setTimeout(() => app.quit(), Number(process.env.CP_AUTO_QUIT_MS));
   win.webContents.once('did-finish-load', () => {
     dlog('[app] renderer loaded');
-    send('asr:state', { paused });
+    send('asr:state', { started, paused });
     send('asr:engine', { mode: cloudActive ? 'cloud' : 'local', cloudEnabled: cloudUsable, detail: cloudDetail });
     setTimeout(startDevFeed, 1200);
   });

@@ -1,10 +1,10 @@
 // 双路采集：系统回环（远端/面试官）+ 麦克风（本人/候选人）→ 16k 单声道 PCM → 3200 样本块
 // 说明：采集端只在内存处理、不落盘；是否外发由主进程按云端 ASR 配置决定（仅回环音频可上传，麦克风始终本地）
-(async function startCapture() {
+(function initCaptureController() {
   const report = (st, detail) => { if (window.updateCaptureStatus) window.updateCaptureStatus(st, detail); };
   let state = null;
-  try { state = await window.cp.getState(); } catch {}
-  if (state && state.devFeed) { report('live', 'dev-feed'); return; }
+  let capturing = false;
+  let deviceListenerAdded = false;
 
   function pump(track, source) {
     const ctx = new AudioContext({ sampleRate: 16000 });
@@ -45,6 +45,7 @@
   let loopRestartTimer = null;
   let loopRestarting = false;
   let loopFailures = 0;
+  let pollTimer = null;
 
   function cleanupLoop() {
     if (loopTrack) {
@@ -68,17 +69,17 @@
   }
 
   function scheduleLoopRestart(reason, delayMs) {
-    if (loopRestartTimer) return;
+    if (!capturing || loopRestartTimer) return;
     const delay = typeof delayMs === 'number' ? delayMs : Math.min(10000, 1000 * Math.pow(2, Math.min(loopFailures, 3)));
     window.cp.audioStatus('loopback restart scheduled in ' + delay + 'ms (' + reason + ')');
     loopRestartTimer = setTimeout(() => {
       loopRestartTimer = null;
-      startLoopback('重连:' + reason);
+      if (capturing) startLoopback('重连:' + reason);
     }, delay);
   }
 
   async function startLoopback(reason) {
-    if (loopRestarting) return;
+    if (!capturing || loopRestarting) return;
     loopRestarting = true;
     cleanupLoop();
     try {
@@ -86,26 +87,32 @@
       const audioTracks = stream.getAudioTracks();
       stream.getVideoTracks().forEach((t) => { try { t.stop(); } catch {} });
       if (!audioTracks.length) throw new Error('无回环音轨');
+      if (!capturing) {
+        audioTracks.forEach((t) => { try { t.stop(); } catch {} });
+        return;
+      }
       const at = audioTracks[0];
       loopTrack = at;
       loopNodes = pump(at, 'loop');
       at.onended = () => {
         window.cp.audioStatus('loopback track ended');
+        if (!capturing) return;
         report('error', '采集轨道已结束，正在重连…');
         scheduleLoopRestart('track ended');
       };
       at.onmute = () => {
         window.cp.audioStatus('loopback track muted');
-        scheduleLoopRestart('track muted', 1200);
+        if (capturing) scheduleLoopRestart('track muted', 1200);
       };
       at.onunmute = () => {
         window.cp.audioStatus('loopback track unmuted');
-        report('live', at.label || 'System audio');
+        if (capturing) report('live', at.label || 'System audio');
       };
       loopFailures = 0;
       report('live', at.label || 'System audio');
       window.cp.audioStatus('capture started' + (reason ? ' (' + reason + ')' : '') + ': ' + (at.label || '') + ' rate=16000');
     } catch (e) {
+      if (!capturing) return;
       report('error', (e && e.message) || String(e));
       window.cp.audioStatus('capture failed' + (reason ? ' (' + reason + ')' : '') + ': ' + ((e && e.message) || e));
       loopFailures++;
@@ -115,33 +122,94 @@
     }
   }
 
-  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  // 2) 麦克风（本人声音，仅本地识别进入对话上下文/转写，不参与提问触发）
+  let micStream = null;
+  let micTrack = null;
+  let micNodes = null;
+
+  function cleanupMic() {
+    if (micTrack) { try { micTrack.stop(); } catch {} micTrack = null; }
+    if (micStream) { try { micStream.getTracks().forEach((t) => t.stop()); } catch {} micStream = null; }
+    if (micNodes) {
+      try {
+        micNodes.proc.disconnect();
+        micNodes.src.disconnect();
+        micNodes.zero.disconnect();
+        micNodes.ctx.close();
+      } catch {}
+      micNodes = null;
+    }
+  }
+
+  async function startMic() {
+    if (!capturing) return;
+    if (!state || state.micEnabled !== false) {
+      try {
+        const mstream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        if (!capturing) {
+          mstream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+          return;
+        }
+        micStream = mstream;
+        const mt = mstream.getAudioTracks()[0];
+        if (mt) {
+          micTrack = mt;
+          micNodes = pump(mt, 'mic');
+          window.cp.audioStatus('mic started: ' + (mt.label || ''));
+        } else {
+          window.cp.audioStatus('mic: no audio track');
+        }
+      } catch (e) {
+        window.cp.audioStatus('mic failed: ' + ((e && e.message) || e));
+      }
+    }
+  }
+
+  function beginCapture() {
+    if (capturing) return;
+    capturing = true;
+    loopFailures = 0;
+    window.cp.audioStatus('capture begin');
+    startLoopback('start');
+    startMic();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (!capturing) return;
+      if (loopTrack && loopTrack.readyState === 'ended' && !loopRestarting) {
+        window.cp.audioStatus('loopback ended detected by poll');
+        scheduleLoopRestart('ended-poll');
+      }
+    }, 3000);
+  }
+
+  function stopCapture() {
+    if (!capturing) return;
+    capturing = false;
+    if (loopRestartTimer) { clearTimeout(loopRestartTimer); loopRestartTimer = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    cleanupLoop();
+    cleanupMic();
+    window.cp.audioStatus('capture stopped');
+  }
+
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener && !deviceListenerAdded) {
+    deviceListenerAdded = true;
     navigator.mediaDevices.addEventListener('devicechange', () => {
+      if (!capturing) return;
       window.cp.audioStatus('audio devicechange');
       scheduleLoopRestart('devicechange', 600);
     });
   }
-  await startLoopback('start');
-  setInterval(() => {
-    if (loopTrack && loopTrack.readyState === 'ended' && !loopRestarting) {
-      window.cp.audioStatus('loopback ended detected by poll');
-      scheduleLoopRestart('ended-poll');
-    }
-  }, 3000);
 
-  // 2) 麦克风（本人声音，仅本地识别进入对话上下文/转写，不参与提问触发）
-  if (!state || state.micEnabled !== false) {
-    try {
-      const mstream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      const mt = mstream.getAudioTracks()[0];
-      if (mt) {
-        pump(mt, 'mic');
-        window.cp.audioStatus('mic started: ' + (mt.label || ''));
-      } else {
-        window.cp.audioStatus('mic: no audio track');
-      }
-    } catch (e) {
-      window.cp.audioStatus('mic failed: ' + ((e && e.message) || e));
-    }
-  }
+  window.cp.on('asr:state', (d) => {
+    if (!d) return;
+    if (d.started) { if (!capturing) beginCapture(); }
+    else stopCapture();
+  });
+
+  (async function init() {
+    try { state = await window.cp.getState(); } catch {}
+    if (state && state.devFeed) { report('live', 'dev-feed'); return; }
+    if (state && state.started) beginCapture();
+  })();
 })();

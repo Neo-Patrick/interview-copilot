@@ -12,16 +12,33 @@
       <div class="tabs">
         <button id="tab-ask" class="tab active">提词</button>
         <button id="tab-kb" class="tab">题库</button>
+        <button id="tab-history" class="tab">记录</button>
       </div>
       <div class="win-btns">
         <button id="btn-opacity" title="切换背景透明度">◐</button>
-        <button id="btn-pause" title="暂停/继续收音 (Alt+P)">⏸</button>
+        <button id="btn-end" class="end-btn hidden" title="结束本次面试">结束面试</button>
+        <button id="btn-pause" class="hidden" title="暂停/继续收音 (Alt+P)">⏸</button>
         <button id="btn-hide" title="隐藏窗口 (Alt+Q 呼出/关闭)">✕</button>
         <button id="btn-quit" title="退出程序">⏻</button>
       </div>
     </header>
 
-    <main id="view-ask">
+    <main id="view-start">
+      <div class="start-card">
+        <div class="start-eyebrow">面试准备</div>
+        <div class="start-title">准备开始面试</div>
+        <div class="start-desc">点击下方按钮后才会开始收音、识别并显示提词。</div>
+        <div class="start-status" id="start-status">…</div>
+        <button id="btn-start">开始面试</button>
+        <ul class="start-tips">
+          <li>请确认会议软件扬声器与 Windows 默认输出设备一致。</li>
+          <li>面试中按 Alt+P 可暂停/继续，结束时点击右上角「结束面试」。</li>
+          <li id="start-cloud-tip" class="hidden">云端 ASR 已启用：按输入音频时长计费（含静音段），结束后请及时点击「结束面试」。</li>
+        </ul>
+      </div>
+    </main>
+
+    <main id="view-ask" class="hidden">
       <section id="transcript">
         <div id="hist"></div>
         <div id="live"><span class="who">面试官</span><span id="live-text">等待收音…</span></div>
@@ -51,7 +68,30 @@
       <div id="kb-list"></div>
     </main>
 
-    <footer id="inputbar">
+    <main id="view-history" class="hidden">
+      <div id="history-list-view">
+        <div class="history-toolbar">
+          <span class="history-title">面试记录</span>
+          <span id="history-count" class="dim"></span>
+          <button id="history-refresh" title="刷新记录">↻</button>
+        </div>
+        <div id="history-list"></div>
+      </div>
+      <div id="history-detail-view" class="hidden">
+        <div class="history-detail-bar">
+          <button id="history-back">← 返回</button>
+          <span id="history-detail-title"></span>
+          <button id="history-export-md">导出 Markdown</button>
+          <button id="history-export-json">导出 JSON</button>
+          <button id="history-delete" class="danger">删除</button>
+        </div>
+        <div id="history-detail-meta" class="dim"></div>
+        <div id="history-notice" class="history-notice hidden"></div>
+        <div id="history-detail-body"></div>
+      </div>
+    </main>
+
+    <footer id="inputbar" class="hidden">
       <input id="ask-input" placeholder="手动输入问题，回车提问（Alt+H 聚焦）" />
       <button id="ask-btn">提问</button>
     </footer>

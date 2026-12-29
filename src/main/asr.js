@@ -236,6 +236,15 @@ class AsrEngine {
     return out;
   }
 
+  reset() {
+    this.lastPartial = '';
+    this.uttBuf = [];
+    this.uttLen = 0;
+    this.uttEnergy = 0;
+    this.uttPeak = 0;
+    try { if (this.rec) this.stream = this.rec.createStream(); } catch {}
+  }
+
   readWav16k(wavPath) {
     const w = readWavFile(wavPath);
     return resampleLinear(w.samples, w.sampleRate, 16000);

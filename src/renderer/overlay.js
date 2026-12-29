@@ -1,37 +1,65 @@
 const $ = (id) => document.getElementById(id);
 const els = {
-  dot: $('dot'), tabAsk: $('tab-ask'), tabKb: $('tab-kb'),
-  viewAsk: $('view-ask'), viewKb: $('view-kb'),
+  dot: $('dot'), tabAsk: $('tab-ask'), tabKb: $('tab-kb'), tabHistory: $('tab-history'),
+  viewStart: $('view-start'), viewAsk: $('view-ask'), viewKb: $('view-kb'), viewHistory: $('view-history'),
+  inputbar: $('inputbar'),
+  btnStart: $('btn-start'), btnEnd: $('btn-end'),
   btnPause: $('btn-pause'), btnHide: $('btn-hide'), btnQuit: $('btn-quit'), btnOpacity: $('btn-opacity'),
+  startStatus: $('start-status'), startCloudTip: $('start-cloud-tip'),
   transcript: $('transcript'), hist: $('hist'), liveText: $('live-text'),
   qaEmpty: $('qa-empty'), qaBody: $('qa-body'), badge: $('badge'), qtime: $('qtime'),
   question: $('question'), resolvedLine: $('resolved-line'), answer: $('answer'), cands: $('cands'),
   fusionWrap: $('fusion-wrap'), fusionBadge: $('fusion-badge'), fusionTime: $('fusion-time'), fusionAnswer: $('fusion-answer'),
   kbSearch: $('kb-search'), kbNew: $('kb-new'), kbReload: $('kb-reload'), kbList: $('kb-list'),
+  historyListView: $('history-list-view'), historyDetailView: $('history-detail-view'),
+  historyCount: $('history-count'), historyRefresh: $('history-refresh'), historyList: $('history-list'),
+  historyBack: $('history-back'), historyDetailTitle: $('history-detail-title'),
+  historyExportMd: $('history-export-md'), historyExportJson: $('history-export-json'), historyDelete: $('history-delete'),
+  historyDetailMeta: $('history-detail-meta'), historyNotice: $('history-notice'), historyDetailBody: $('history-detail-body'),
   input: $('ask-input'), askBtn: $('ask-btn'),
   statLeft: $('stat-left'), statRight: $('stat-right'),
 };
 
 const state = {
   hist: [],
-  captureState: 'init',
-  captureText: '等待开始…',
+  captureState: 'ready',
+  captureText: '待开始',
   kbItems: [],
   kbFilter: '',
   kbEditing: null,
   newDraft: null,
   appState: null,
   asrEngine: { mode: 'local', cloudEnabled: false, detail: '' },
+  started: false,
   paused: false,
+  activeTab: 'ask',
+  stateApplied: false,
+  historyItems: [],
+  historyDetailId: null,
+  historyDetail: null,
+  historyNoticeTimer: null,
+  historyDeleting: false,
 };
 
+function renderViews() {
+  const tab = state.activeTab;
+  els.tabAsk.classList.toggle('active', tab === 'ask');
+  els.tabKb.classList.toggle('active', tab === 'kb');
+  els.tabHistory.classList.toggle('active', tab === 'history');
+  els.viewKb.classList.toggle('hidden', tab !== 'kb');
+  els.viewHistory.classList.toggle('hidden', tab !== 'history');
+  els.viewStart.classList.toggle('hidden', !(tab === 'ask' && !state.started));
+  els.viewAsk.classList.toggle('hidden', !(tab === 'ask' && state.started));
+  els.inputbar.classList.toggle('hidden', !(tab === 'ask' && state.started));
+  els.btnPause.classList.toggle('hidden', !state.started);
+  els.btnEnd.classList.toggle('hidden', !state.started);
+}
+
 function showTab(t) {
-  const ask = t === 'ask';
-  els.viewAsk.classList.toggle('hidden', !ask);
-  els.viewKb.classList.toggle('hidden', ask);
-  els.tabAsk.classList.toggle('active', ask);
-  els.tabKb.classList.toggle('active', !ask);
-  if (!ask) loadKb();
+  state.activeTab = t === 'kb' ? 'kb' : (t === 'history' ? 'history' : 'ask');
+  renderViews();
+  if (state.activeTab === 'kb') loadKb();
+  else if (state.activeTab === 'history') loadHistoryList();
 }
 
 function setDot(kind) {
@@ -40,7 +68,9 @@ function setDot(kind) {
 
 function renderStatus() {
   const st = state.appState || {};
-  const cap = state.captureState === 'live' ? '收音中' : (state.captureState === 'paused' ? '已暂停' : state.captureText);
+  const cap = !state.started ? '待开始'
+    : (state.paused ? '已暂停'
+      : (state.captureState === 'live' ? '收音中' : state.captureText));
   const eng = state.asrEngine || {};
   const engLabel = eng.mode === 'cloud' ? '云端' : (eng.cloudEnabled ? '本地兜底' : '本地');
   els.statLeft.textContent = `${cap} · 题库 ${st.kbEnabled ?? '-'}/${st.kbTotal ?? '-'} · LLM ${st.llmConfigured ? st.llmModel : '未配Key'} · ASR ${engLabel}`;
@@ -48,27 +78,38 @@ function renderStatus() {
   els.statRight.textContent = `${hk.toggle || 'Alt+Q'} 显隐 · ${hk.ask || 'Alt+H'} 提问 · ${hk.pause || 'Alt+P'} 暂停`;
 }
 
+function renderStartInfo() {
+  if (!els.startStatus) return;
+  const st = state.appState || {};
+  const eng = state.asrEngine || {};
+  const kbText = `题库 ${st.kbEnabled ?? '-'}/${st.kbTotal ?? '-'}`;
+  const llmText = st.llmConfigured ? `LLM ${st.llmModel || '已配置'}` : 'LLM 未配置 Key（仅题库直中可用）';
+  const asrText = `ASR ${eng.mode === 'cloud' ? '云端' : (eng.cloudEnabled ? '云端优先（本地兜底）' : '本地')}`;
+  els.startStatus.textContent = `${kbText} · ${llmText} · ${asrText}`;
+  els.startCloudTip.classList.toggle('hidden', !eng.cloudEnabled);
+}
+
 async function refreshState() {
   try {
     state.appState = await window.cp.getState();
     if (state.appState && state.appState.asrEngine) state.asrEngine = state.appState.asrEngine;
-    if (state.appState && state.appState.paused) {
-      state.paused = true;
-      els.btnPause.textContent = '▶';
-      window.updateCaptureStatus('paused');
+    if (!state.stateApplied && state.appState) {
+      applyInterviewState({ started: !!state.appState.started, paused: !!state.appState.paused });
     }
   } catch {}
   renderStatus();
+  renderStartInfo();
 }
 
 window.cp.on('asr:engine', (d) => {
   if (!d) return;
   state.asrEngine = d;
   renderStatus();
+  renderStartInfo();
 });
 
 window.updateCaptureStatus = (st, detail) => {
-  if (state.paused && st === 'live') { renderStatus(); return; }
+  if ((!state.started || state.paused) && st === 'live') { renderStatus(); return; }
   const prev = state.captureState;
   state.captureState = st;
   if (st === 'live') {
@@ -79,6 +120,7 @@ window.updateCaptureStatus = (st, detail) => {
     }
   }
   else if (st === 'paused') { state.captureText = '已暂停'; setDot('paused'); }
+  else if (st === 'ready') { state.captureText = '待开始'; setDot(''); }
   else if (st === 'error') { state.captureText = '抓音失败'; setDot('error'); els.liveText.textContent = '抓音失败：' + (detail || '') + '（可手动输入提问）'; }
   renderStatus();
 };
@@ -109,6 +151,48 @@ function setLive(text, interim) {
 
 // ---------- QA ----------
 let cur = { id: 0 };
+
+function resetPromptView() {
+  state.hist = [];
+  els.hist.innerHTML = '';
+  setLive('等待收音…', false);
+  cur = { id: 0 };
+  els.qaEmpty.classList.remove('hidden');
+  els.qaBody.classList.add('hidden');
+  resetFusion();
+  els.resolvedLine.classList.add('hidden');
+  els.resolvedLine.textContent = '';
+  els.question.textContent = '—';
+  els.answer.textContent = '';
+  els.cands.innerHTML = '';
+  els.badge.textContent = '—';
+  els.badge.className = 'badge';
+  els.qtime.textContent = '';
+  els.input.value = '';
+}
+
+function applyInterviewState(d) {
+  if (!d) return;
+  const wasStarted = state.started;
+  state.started = !!d.started;
+  state.paused = !!d.paused;
+  if (!state.started) {
+    if (wasStarted) resetPromptView();
+    state.captureState = 'ready';
+    state.captureText = '待开始';
+    setDot('');
+  } else if (state.paused) {
+    window.updateCaptureStatus('paused');
+    els.btnPause.textContent = '▶';
+  } else {
+    window.updateCaptureStatus('live');
+    els.btnPause.textContent = '⏸';
+  }
+  state.stateApplied = true;
+  renderViews();
+  renderStatus();
+  renderStartInfo();
+}
 
 function renderCands(cands, excludeId) {
   els.cands.innerHTML = '';
@@ -190,6 +274,7 @@ function resetFusion() {
 }
 
 function qaStart(d) {
+  if (!state.started) return;
   cur = { id: d.id, question: d.question, ans: '' };
   els.qaEmpty.classList.add('hidden');
   els.qaBody.classList.remove('hidden');
@@ -331,28 +416,301 @@ window.cp.on('qa:start', qaStart);
 
 // ---------- asr events ----------
 window.cp.on('asr:partial', (d) => {
+  if (!state.started) return;
   if (d.text) setLive(d.text, true);
 });
 window.cp.on('asr:final', (d) => {
+  if (!state.started) return;
   pushFinal(d.text, d.speaker, d.role);
   setLive('…', false);
 });
 window.cp.on('asr:no-question', () => {});
 window.cp.on('asr:error', (d) => { state.captureState = 'error'; state.captureText = 'ASR 错误'; setDot('error'); renderStatus(); });
 window.cp.on('asr:state', (d) => {
-  state.paused = !!d.paused;
-  els.btnPause.textContent = state.paused ? '▶' : '⏸';
-  if (state.paused) window.updateCaptureStatus('paused');
-  else { window.updateCaptureStatus('live'); renderStatus(); }
+  applyInterviewState(d);
 });
 window.cp.on('ui:focus-input', () => {
+  if (!state.started) return;
   showTab('ask');
   els.input.focus();
   els.input.select();
 });
 
-// ---------- input ----------
+// ---------- history ----------
+function fmtDT(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fmtClock(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function fmtDuration(startIso, endIso) {
+  const s = Date.parse(startIso);
+  const e = Date.parse(endIso);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return '';
+  const sec = Math.round((e - s) / 1000);
+  if (sec < 60) return `${sec}秒`;
+  const m = Math.floor(sec / 60);
+  const r = sec % 60;
+  if (m < 60) return r ? `${m}分${r}秒` : `${m}分钟`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? `${h}小时${rm}分` : `${h}小时`;
+}
+function historySourceText(qa) {
+  const ms = typeof qa.ms === 'number' ? `${qa.ms}ms` : '';
+  const score = typeof qa.score === 'number' ? `，score=${qa.score.toFixed(2)}` : '';
+  if (qa.source === 'kb') {
+    return `题库命中（${qa.kbId || '-'}${qa.via === 'ai-analyze' ? '，AI预分析' : ''}${score}${ms ? '，' + ms : ''}）`;
+  }
+  if (qa.source === 'fusion') return `AI 融合版·依据题库（${qa.kbId || '-'}${ms ? '，' + ms : ''}）`;
+  if (qa.source === 'knowledge') return `知识题·AI 生成（依据 ${qa.kbId || '-'}${ms ? '，' + ms : ''}）`;
+  if (qa.source === 'llm') return `AI 生成${ms ? `（${ms}）` : ''}`;
+  return '未命中 / 无答案';
+}
+function showHistoryNotice(msg, isErr) {
+  if (state.historyNoticeTimer) { clearTimeout(state.historyNoticeTimer); state.historyNoticeTimer = null; }
+  els.historyNotice.textContent = msg;
+  els.historyNotice.classList.toggle('error', !!isErr);
+  els.historyNotice.classList.remove('hidden');
+  state.historyNoticeTimer = setTimeout(() => {
+    state.historyNoticeTimer = null;
+    els.historyNotice.classList.add('hidden');
+  }, 5000);
+}
+function hideHistoryNotice() {
+  if (state.historyNoticeTimer) { clearTimeout(state.historyNoticeTimer); state.historyNoticeTimer = null; }
+  els.historyNotice.classList.add('hidden');
+  els.historyNotice.textContent = '';
+}
+function showHistoryListPane() {
+  els.historyDetailView.classList.add('hidden');
+  els.historyListView.classList.remove('hidden');
+}
+function showHistoryDetailPane() {
+  els.historyListView.classList.add('hidden');
+  els.historyDetailView.classList.remove('hidden');
+}
+function renderHistoryList() {
+  els.historyList.innerHTML = '';
+  els.historyCount.textContent = state.historyItems.length ? `${state.historyItems.length} 场` : '';
+  if (!state.historyItems.length) {
+    const e = document.createElement('div');
+    e.className = 'history-empty';
+    e.textContent = '暂无已结束的面试记录。点击「提词」页的「开始面试」并结束后，本场记录会出现在这里。';
+    els.historyList.appendChild(e);
+    return;
+  }
+  for (const item of state.historyItems) {
+    const card = document.createElement('div');
+    card.className = 'history-card';
+    const main = document.createElement('div');
+    main.className = 'history-card-main';
+    const top = document.createElement('div');
+    top.className = 'history-card-top';
+    const time = document.createElement('span');
+    time.className = 'history-card-time';
+    time.textContent = fmtDT(item.startedAt);
+    const meta = document.createElement('span');
+    meta.className = 'history-card-meta';
+    const dur = fmtDuration(item.startedAt, item.endedAt);
+    meta.textContent = `转写 ${item.transcriptCount} 条 · 问答 ${item.qaCount} 条${dur ? ` · 时长 ${dur}` : ''}`;
+    top.append(time, meta);
+    const prev = document.createElement('div');
+    prev.className = 'history-card-preview';
+    prev.textContent = item.preview || (item.qaCount ? '（无预览）' : '（无问答，仅转写）');
+    main.append(top, prev);
+    const del = document.createElement('button');
+    del.className = 'history-card-del';
+    del.textContent = '删除';
+    del.title = '移入回收站';
+    del.onclick = async (ev) => {
+      ev.stopPropagation();
+      const ok = await deleteHistoryItem(item.id);
+      if (ok) await loadHistoryList();
+    };
+    card.append(main, del);
+    card.onclick = () => openHistoryDetail(item.id);
+    els.historyList.appendChild(card);
+  }
+}
+async function loadHistoryList() {
+  state.historyDetailId = null;
+  state.historyDetail = null;
+  hideHistoryNotice();
+  showHistoryListPane();
+  try {
+    const res = await window.cp.historyList();
+    if (!res || !res.ok) {
+      state.historyItems = [];
+      els.historyCount.textContent = '';
+      els.historyList.innerHTML = '';
+      const e = document.createElement('div');
+      e.className = 'history-empty';
+      e.textContent = '加载失败：' + ((res && res.error) || '未知错误');
+      els.historyList.appendChild(e);
+      return;
+    }
+    state.historyItems = Array.isArray(res.items) ? res.items : [];
+    renderHistoryList();
+  } catch (e) {
+    state.historyItems = [];
+    els.historyCount.textContent = '';
+    els.historyList.innerHTML = '';
+    const el = document.createElement('div');
+    el.className = 'history-empty';
+    el.textContent = '加载失败：' + ((e && e.message) || String(e));
+    els.historyList.appendChild(el);
+  }
+}
+async function openHistoryDetail(id) {
+  try {
+    const res = await window.cp.historyGet(id);
+    if (!res || !res.ok) {
+      window.alert('打开记录失败：' + ((res && res.error) || '未知错误'));
+      return;
+    }
+    state.historyDetailId = res.id;
+    state.historyDetail = res.data || {};
+    hideHistoryNotice();
+    renderHistoryDetail();
+    showHistoryDetailPane();
+  } catch (e) {
+    window.alert('打开记录失败：' + ((e && e.message) || String(e)));
+  }
+}
+function renderHistoryDetail() {
+  const data = state.historyDetail || {};
+  const id = state.historyDetailId || '';
+  const tr = Array.isArray(data.transcript) ? data.transcript : [];
+  const qa = Array.isArray(data.qa) ? data.qa : [];
+  els.historyDetailTitle.textContent = `${fmtDT(data.startedAt)} · ${id}`;
+  const dur = fmtDuration(data.startedAt, data.endedAt);
+  els.historyDetailMeta.textContent = `开始 ${fmtDT(data.startedAt)} · 结束 ${data.endedAt ? fmtDT(data.endedAt) : '—'}${dur ? ' · 时长 ' + dur : ''} · 转写 ${tr.length} 条 · 问答 ${qa.length} 条`;
+  const body = els.historyDetailBody;
+  body.innerHTML = '';
+  const addSection = (title) => {
+    const el = document.createElement('div');
+    el.className = 'detail-section-title';
+    el.textContent = title;
+    body.appendChild(el);
+  };
+  addSection(`转写（${tr.length}）`);
+  if (!tr.length) {
+    const e = document.createElement('div');
+    e.className = 'history-empty';
+    e.textContent = '本场没有转写记录。';
+    body.appendChild(e);
+  }
+  for (const u of tr) {
+    const row = document.createElement('div');
+    row.className = 'detail-row' + (u.role === 'candidate' ? ' me' : '');
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = fmtClock(u.at);
+    const who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = u.role === 'candidate' ? '我' : (u.speaker ? `说话人${u.speaker}` : '面试官');
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = u.text || '';
+    row.append(t, who, txt);
+    body.appendChild(row);
+  }
+  addSection(`问答（${qa.length}）`);
+  if (!qa.length) {
+    const e = document.createElement('div');
+    e.className = 'history-empty';
+    e.textContent = '本场没有问答记录。';
+    body.appendChild(e);
+  }
+  for (const q of qa) {
+    const card = document.createElement('div');
+    card.className = 'detail-qa';
+    const qEl = document.createElement('div');
+    qEl.className = 'q';
+    qEl.textContent = q.question || '';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const parts = [];
+    if (q.resolved && q.resolved !== q.question) parts.push('理解为：' + q.resolved);
+    if (q.anchor) parts.push('话题锚点：' + q.anchor);
+    parts.push('来源：' + historySourceText(q));
+    if (q.error) parts.push('错误：' + q.error);
+    meta.textContent = parts.join(' · ');
+    card.append(qEl, meta);
+    const ans = document.createElement('div');
+    ans.className = 'answer';
+    ans.textContent = q.answer || '（无回答）';
+    card.appendChild(ans);
+    body.appendChild(card);
+  }
+  body.scrollTop = 0;
+}
+async function deleteHistoryItem(id) {
+  const item = state.historyItems.find((x) => x.id === id);
+  const label = item ? `${fmtDT(item.startedAt)}（转写 ${item.transcriptCount} 条 / 问答 ${item.qaCount} 条）` : id;
+  if (!window.confirm(`确定删除该场面试记录吗？\n${label}\n将移入 Windows 回收站，可从回收站恢复。`)) return false;
+  state.historyDeleting = true;
+  try {
+    const res = await window.cp.historyDelete(id);
+    if (!res || !res.ok) {
+      window.alert('删除失败：' + ((res && res.error) || '未知错误'));
+      return false;
+    }
+    return true;
+  } catch (e) {
+    window.alert('删除失败：' + ((e && e.message) || String(e)));
+    return false;
+  } finally {
+    state.historyDeleting = false;
+  }
+}
+async function exportHistory(format) {
+  if (!state.historyDetailId) return;
+  els.historyExportMd.disabled = true;
+  els.historyExportJson.disabled = true;
+  try {
+    const res = await window.cp.historyExport(state.historyDetailId, format);
+    if (!res || !res.ok) showHistoryNotice('导出失败：' + ((res && res.error) || '未知错误'), true);
+    else if (!res.canceled && res.path) showHistoryNotice('已导出：' + res.path, false);
+  } catch (e) {
+    showHistoryNotice('导出失败：' + ((e && e.message) || String(e)), true);
+  } finally {
+    els.historyExportMd.disabled = false;
+    els.historyExportJson.disabled = false;
+  }
+}
+els.historyRefresh.onclick = () => loadHistoryList();
+els.historyBack.onclick = () => loadHistoryList();
+els.historyExportMd.onclick = () => exportHistory('md');
+els.historyExportJson.onclick = () => exportHistory('json');
+els.historyDelete.onclick = async () => {
+  if (!state.historyDetailId) return;
+  els.historyDelete.disabled = true;
+  try {
+    const ok = await deleteHistoryItem(state.historyDetailId);
+    if (ok) await loadHistoryList();
+  } finally {
+    els.historyDelete.disabled = false;
+  }
+};
+window.cp.on('history:changed', () => {
+  if (state.activeTab !== 'history' || state.historyDeleting) return;
+  loadHistoryList();
+});
+
+// ---------- tabs & window buttons ----------
+els.tabAsk.onclick = () => showTab('ask');
+els.tabKb.onclick = () => showTab('kb');
+els.tabHistory.onclick = () => showTab('history');
 function sendAsk() {
+  if (!state.started) return;
   const text = els.input.value.trim();
   if (!text) return;
   window.cp.ask(text, 'manual');
@@ -362,11 +720,36 @@ els.askBtn.onclick = sendAsk;
 els.input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); sendAsk(); }
 });
-
-// ---------- tabs & window buttons ----------
-els.tabAsk.onclick = () => showTab('ask');
-els.tabKb.onclick = () => showTab('kb');
-els.btnPause.onclick = () => window.cp.togglePause();
+els.btnStart.onclick = async () => {
+  if (state.started) return;
+  els.btnStart.disabled = true;
+  const old = els.btnStart.textContent;
+  els.btnStart.textContent = '正在开始…';
+  try {
+    const res = await window.cp.startInterview();
+    if (res) applyInterviewState(res);
+  } catch (e) {
+    console.error('[start]', e);
+  } finally {
+    els.btnStart.disabled = false;
+    els.btnStart.textContent = old;
+  }
+};
+els.btnEnd.onclick = async () => {
+  if (!state.started) return;
+  const hasContent = state.hist.length > 0 || cur.id > 0;
+  if (hasContent && !window.confirm('确定结束本次面试吗？结束后将清空当前显示。')) return;
+  els.btnEnd.disabled = true;
+  try {
+    const res = await window.cp.endInterview();
+    if (res) applyInterviewState(res);
+  } catch (e) {
+    console.error('[end]', e);
+  } finally {
+    els.btnEnd.disabled = false;
+  }
+};
+els.btnPause.onclick = () => { if (state.started) window.cp.togglePause(); };
 els.btnHide.onclick = () => window.cp.hideWindow();
 els.btnQuit.onclick = () => window.cp.quitApp();
 
@@ -494,5 +877,6 @@ els.kbReload.onclick = async () => { await window.cp.kbReload(); await loadKb();
 
 // ---------- init ----------
 applyAlpha();
+renderViews();
 refreshState();
 setDot('');

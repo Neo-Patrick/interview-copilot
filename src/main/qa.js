@@ -62,6 +62,18 @@ class QA {
 
   setEmitter(fn) { this.emit = fn; }
 
+  endSession() {
+    if (this.abort) { try { this.abort.abort(); } catch {} this.abort = null; }
+    this.recent = [];
+    this.anchor = { id: null, title: '', lastQ: '', lastA: '', at: 0 };
+    this.lastAsked = null;
+  }
+
+  resetForSession(session) {
+    this.endSession();
+    this.session = session;
+  }
+
   addTranscript(text, role) {
     const line = role === 'candidate' ? `我：${text}` : `面试官：${text}`;
     this.recent.push(line);

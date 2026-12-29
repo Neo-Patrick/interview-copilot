@@ -21,6 +21,10 @@ class SpeakerTracker {
     return !!this._ensure();
   }
 
+  reset() {
+    this.speakers = [];
+  }
+
   _ensure() {
     if (this.tried) return this.extractor;
     this.tried = true;
