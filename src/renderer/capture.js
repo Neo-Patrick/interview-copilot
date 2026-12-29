@@ -34,27 +34,100 @@
     src.connect(proc);
     proc.connect(zero);
     zero.connect(ctx.destination);
+    return { ctx, src, proc, zero };
   }
 
   // 1) 系统回环（远端声音 = 面试官）
-  try {
-    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-    const audioTracks = stream.getAudioTracks();
-    stream.getVideoTracks().forEach((t) => t.stop());
-    if (!audioTracks.length) {
-      report('error', '无回环音轨');
-      window.cp.audioStatus('FAIL: no audio track');
-    } else {
-      const at = audioTracks[0];
-      pump(at, 'loop');
-      at.onended = () => report('error', '采集轨道已结束');
-      report('live', at.label || 'System audio');
-      window.cp.audioStatus('capture started: ' + (at.label || '') + ' rate=16000');
+  // 说明：Windows 切换默认输出设备/回环轨道 ended 或静音后，Chromium 回环流可能停止出音；
+  // 这里监听设备变化与轨道状态，自动重新申请回环并记录日志。
+  let loopTrack = null;
+  let loopNodes = null;
+  let loopRestartTimer = null;
+  let loopRestarting = false;
+  let loopFailures = 0;
+
+  function cleanupLoop() {
+    if (loopTrack) {
+      try {
+        loopTrack.onended = null;
+        loopTrack.onmute = null;
+        loopTrack.onunmute = null;
+        loopTrack.stop();
+      } catch {}
+      loopTrack = null;
     }
-  } catch (e) {
-    report('error', (e && e.message) || String(e));
-    window.cp.audioStatus('capture failed: ' + ((e && e.message) || e));
+    if (loopNodes) {
+      try {
+        loopNodes.proc.disconnect();
+        loopNodes.src.disconnect();
+        loopNodes.zero.disconnect();
+        loopNodes.ctx.close();
+      } catch {}
+      loopNodes = null;
+    }
   }
+
+  function scheduleLoopRestart(reason, delayMs) {
+    if (loopRestartTimer) return;
+    const delay = typeof delayMs === 'number' ? delayMs : Math.min(10000, 1000 * Math.pow(2, Math.min(loopFailures, 3)));
+    window.cp.audioStatus('loopback restart scheduled in ' + delay + 'ms (' + reason + ')');
+    loopRestartTimer = setTimeout(() => {
+      loopRestartTimer = null;
+      startLoopback('重连:' + reason);
+    }, delay);
+  }
+
+  async function startLoopback(reason) {
+    if (loopRestarting) return;
+    loopRestarting = true;
+    cleanupLoop();
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      const audioTracks = stream.getAudioTracks();
+      stream.getVideoTracks().forEach((t) => { try { t.stop(); } catch {} });
+      if (!audioTracks.length) throw new Error('无回环音轨');
+      const at = audioTracks[0];
+      loopTrack = at;
+      loopNodes = pump(at, 'loop');
+      at.onended = () => {
+        window.cp.audioStatus('loopback track ended');
+        report('error', '采集轨道已结束，正在重连…');
+        scheduleLoopRestart('track ended');
+      };
+      at.onmute = () => {
+        window.cp.audioStatus('loopback track muted');
+        scheduleLoopRestart('track muted', 1200);
+      };
+      at.onunmute = () => {
+        window.cp.audioStatus('loopback track unmuted');
+        report('live', at.label || 'System audio');
+      };
+      loopFailures = 0;
+      report('live', at.label || 'System audio');
+      window.cp.audioStatus('capture started' + (reason ? ' (' + reason + ')' : '') + ': ' + (at.label || '') + ' rate=16000');
+    } catch (e) {
+      report('error', (e && e.message) || String(e));
+      window.cp.audioStatus('capture failed' + (reason ? ' (' + reason + ')' : '') + ': ' + ((e && e.message) || e));
+      loopFailures++;
+      scheduleLoopRestart('failed');
+    } finally {
+      loopRestarting = false;
+    }
+  }
+
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      window.cp.audioStatus('audio devicechange');
+      scheduleLoopRestart('devicechange', 600);
+    });
+  }
+  await startLoopback('start');
+  setInterval(() => {
+    if (loopTrack && loopTrack.readyState === 'ended' && !loopRestarting) {
+      window.cp.audioStatus('loopback ended detected by poll');
+      scheduleLoopRestart('ended-poll');
+    }
+  }, 3000);
 
   // 2) 麦克风（本人声音，仅本地识别进入对话上下文/转写，不参与提问触发）
   if (!state || state.micEnabled !== false) {

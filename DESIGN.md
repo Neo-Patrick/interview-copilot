@@ -14,8 +14,8 @@ Windows 11 桌面运行的线上面试提词小工具：
 |---|---|
 | 形态 | Windows 11 桌面小工具：置顶半透明浮窗 + 系统内录；仅本机、单人使用 |
 | 场景 | 本人电脑端线上会议面试 / 模拟面试练习 |
-| 音频 | 双路采集：① WASAPI 系统内录（loopback）抓会议远端声音（面试官，可做逐句声纹聚类标 A/B/C）；② 麦克风抓本人声音（标「我」，仅本地识别进入对话上下文，不参与提问触发）。两路音频均只在内存，**不落盘、不出本机** |
-| 识别 | 本地流式 ASR（sherpa-onnx，CPU int8）；音频不出本机 |
+| 音频 | 双路采集：① WASAPI 系统内录（loopback）抓会议远端声音（面试官，可做逐句声纹聚类标 A/B/C；设备切换/轨道中断自动重连）；② 麦克风抓本人声音（标「我」，仅本地识别进入对话上下文，不参与提问触发）。两路音频均只在内存，**不落盘、不出本机** |
+| 识别 | 本地流式 ASR（sherpa-onnx，CPU int8）+ SenseVoice 终句二次解码（回环与麦克风两路，可关闭）；流式为空或低能量终句门控防静音幻觉；音频不出本机 |
 | 答案 | 题库优先：高置信命中直接展示题库原文要点；未命中/弱命中 → LLM 预分析语境与题库归属 → 命中则展示原文并生成 AI 融合版；不属于题库则用事实材料兜底生成 |
 | 发给 LLM | 问题文本 + 去敏事实摘要 + 命中时的题库原文/提纲；**不上传音频**。题库答案与事实材料中不要写入你不希望发送给云端模型的信息 |
 | 题库 | 独立本地题库（应用内增删改/启用/标签）；四类题型（fixed / project / mix / knowledge），支持脚本校验与按 id 合并 |
@@ -49,7 +49,8 @@ Windows 11 桌面运行的线上面试提词小工具：
         ▼                                       ▼
   流式 ASR（zipformer int8）              流式 ASR（同一模型，独立实例）
         │  静音切句                               │
-        ├─ SenseVoice 终句二次解码（可选）         ├─ 去重 + 同音纠错
+        ├─ 空静音/低能量门控（流式为空不二次解码）  ├─ 去重 + 同音纠错
+        ├─ SenseVoice 终句二次解码（可选）         ├─ 空静音/低能量门控
         ├─ 同音纠错 + 叠字去重                     ▼
         ├─ 逐句声纹聚类（可选，A/B/C…）     转写标「我：」
         ▼                                       │
@@ -123,9 +124,10 @@ Windows 11 桌面运行的线上面试提词小工具：
 
 | 组件 | 选型 | 说明 |
 |---|---|---|
-| 壳 | Electron 45（Node 20+） | 浮窗、全局快捷键、setContentProtection、回环音频授权 |
-| 系统内录 | Chromium `getDisplayMedia` 回环（`audio: 'loopback'`） | 通过 `session.setDisplayMediaRequestHandler` 授权，免用户选择器 |
-| 本地 ASR | `sherpa-onnx-node@2.0.4` + 流式双语 zipformer int8 | 流式字幕；SenseVoice int8 做终句二次解码（可选） |
+| 壳 | Electron 45（Node 22.12+） | 浮窗、全局快捷键、setContentProtection、回环音频授权 |
+| 系统内录 | Chromium `getDisplayMedia` 回环（`audio: 'loopback'`） | 通过 `session.setDisplayMediaRequestHandler` 授权，免用户选择器；仅录 Windows 默认输出设备 |
+| 采集容错 | `devicechange` + track `ended/muted` + 3 秒轮询 | 回环轨道中断/设备切换时自动重新申请回环并按退避重试，写 `[capture]` 日志；重连成功恢复收音状态 |
+| 本地 ASR | `sherpa-onnx-node@2.0.4` + 流式双语 zipformer int8 | 流式字幕；SenseVoice int8 终句二次解码（回环/麦克风两路，可关闭）；空静音/低能量终句门控防「我。」类幻觉 |
 | 声纹聚类 | sherpa-onnx `SpeakerEmbeddingExtractor` + Campplus 模型（可选） | 逐句 embedding 与质心余弦相似度聚类，匿名标签 A/B/C… |
 | 检索 | 自实现 BM25（中文 char bigram，无需分词依赖） | 毫秒级，命中阈值可配置 |
 | LLM | OpenAI 兼容 Chat Completions，默认 DeepSeek | `baseUrl` / `model` / `apiKey` 存 `config/local.json`（不入库） |
@@ -173,7 +175,8 @@ interview-copilot/
 ## 10. 已知限制
 
 - 内容保护（`WDA_EXCLUDEFROMCAPTURE`）为尽力而为，不同 Windows 版本、会议软件共享方式下表现可能不同；请用应急隐藏热键兜底。
-- 本地流式小模型对术语、口音、弱嗓音仍有误差：已做叠字去重、同音纠错、SenseVoice 二次解码；关键问题可用底部输入框手动输入。
+- 回环只录 Windows 默认输出设备；若会议软件单独指定其他扬声器或中途切换设备，回环可能无声（已对设备变更/轨道中断自动重连并写日志，但仍需保持默认输出设备一致）。
+- 本地流式小模型对术语、口音、弱嗓音仍有误差：已做叠字去重、同音纠错、回环/麦克风双路 SenseVoice 终句二次解码与静音门控；关键问题可用底部输入框手动输入。
 - 自动提问基于疑问词/引导语启发式，可能误触发或漏触发；手动输入始终可用。
 - 声纹聚类只给匿名标签（A/B/C），不识别真实身份，不支持重叠说话，音色相近可能并成一人。
 - 语境补全与题库归属依赖 LLM 预分析（需配置 API Key）；无 Key 时仅保留 BM25 题库直中链路。

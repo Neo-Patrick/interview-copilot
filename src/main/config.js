@@ -21,6 +21,8 @@ const DEFAULTS = {
     // SenseVoice 终句二次解码（模型目录存在时自动启用）
     senseVoice: true,
     senseVoiceLanguage: 'zh',
+    // 终句最低能量（RMS）：低于该值视为静音/底噪，丢弃终句，避免无声音时出现识别幻觉
+    minFinalRms: 0.0025,
   },
   kb: {
     // 命中判定：常规 (score>=threshold 且 coverage>=minCoverage)

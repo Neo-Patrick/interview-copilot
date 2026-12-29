@@ -31,9 +31,9 @@ Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路�
 
 ## 功能特性
 
-- **双路采集**：系统回环抓会议远端声音（标「面试官」/说话人 A/B/C），麦克风抓本人声音（标「我：」，只进入对话上下文，不触发提问）。
-- **本地流式 ASR**：`sherpa-onnx-node` + 流式双语 zipformer int8；可选 SenseVoice int8 对终句二次解码，提高沙哑/鼻音/快语速下准确率。
-- **识别增强**：叠字去重（保护「说说/讲讲/谢谢」等正常叠词）、同音纠错词典（`data/asr-fixes.json`）、音频峰值归一。
+- **双路采集**：系统回环抓会议远端声音（标「面试官」/说话人 A/B/C），麦克风抓本人声音（标「我：」，只进入对话上下文，不触发提问）；回环轨道中断/设备切换时自动重连。
+- **本地流式 ASR**：`sherpa-onnx-node` + 流式双语 zipformer int8；两路终句均支持 SenseVoice int8 二次解码（可关闭），提高沙哑/鼻音/快语速下准确率。
+- **识别增强**：叠字去重（保护「说说/讲讲/谢谢」等正常叠词）、同音纠错词典（`data/asr-fixes.json`）、音频峰值归一、空静音/低能量终句门控（避免无声时幻觉出「我」等单字）、回环断流自动重连。
 - **说话人区分（可选）**：逐句声纹 embedding 与质心余弦相似度聚类，匿名标签 A/B/C。
 - **三层问答管线**：
   1. BM25 高置信直中（毫秒级展示题库原文）；
@@ -381,14 +381,14 @@ node scripts/validate-kb.js
 
 ## 双路采集与识别增强
 
-- **系统回环**：`getDisplayMedia({ video: true, audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false } })` → 16k 单声道 → 流式 ASR。回环只包含系统播放的声音（会议远端）；请使用扬声器或耳机并确认系统默认输出设备。
-- **麦克风**：`getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } })` → 16k 单声道 → 独立流式 ASR 实例 → 转写标「我：」，写入会话与对话上下文，**不参与提问触发**。`config/local.json` 设 `capture.mic:false` 可关闭。
+- **系统回环**：`getDisplayMedia({ video: true, audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false } })` → 16k 单声道 → 流式 ASR。回环只包含系统播放的声音（会议远端）；请使用扬声器或耳机并确认系统默认输出设备。回环仅录 **Windows 默认输出设备**，若会议软件单独指定了其他扬声器可能无声，请保持两者一致。监听 `devicechange`、轨道 `ended/muted` 及每 3 秒轮询 `ended`，会自动重新申请回环并记录 `[capture] audio devicechange`、`loopback track ended/muted`、`capture started (重连:…)`；重连成功后恢复收音中状态。
+- **麦克风**：`getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } })` → 16k 单声道 → 独立流式 ASR 实例 → 终句同样走 SenseVoice 二次解码 → 转写标「我：」，写入会话与对话上下文，**不参与提问触发**。`config/local.json` 设 `capture.mic:false` 可关闭。
 - **音频只在内存**：两块音频均不写入磁盘；会话记录只含文本。
 - **叠字去重**：折叠流式模型常见的重复字词（「请请你」「介绍介绍」「消费消费」），保留「说说/讲讲/谢谢」等正常叠词。
-- **同音纠错**：`data/asr-fixes.json` 在字幕、终句与问答文本上做顺序替换。
-- **终句二次解码（SenseVoice）**：静音切句后，用 SenseVoice 离线重识别当前句作为最终文本（带标点，对沙哑/鼻音/快语速更稳）；解码前做峰值归一。日志 `tmp/main.log` 中可见 `final[sensevoice xxxms]` 与 `stream文本` 对照。
+- **同音纠错**：`data/asr-fixes.json` 在字幕、终句与问答文本上做顺序替换（长词在前；可按自己的术语持续补充）。
+- **终句二次解码（SenseVoice）**：静音切句后，仅在流式已识别出文本时用 SenseVoice 离线重识别当前句作为最终文本（**回环与麦克风两路均启用**；带标点，对沙哑/鼻音/快语速更稳）；解码前做峰值归一。流式为空、RMS 低于 `asr.minFinalRms`（默认 0.0025）或仅单字无实义噪声的终句会被丢弃，避免静音/底噪下幻觉出「我。」等。日志 `tmp/main.log` 中可见 `final[sensevoice xxxms]`、`rms=` 与 `stream文本` 对照。
 - **说话人区分（可选）**：对整句提声纹 embedding，与已有说话人质心算余弦相似度；≥ `speaker.threshold`（默认 0.55）归为同一人，否则新建说话人（A/B/C…，上限 `speaker.maxSpeakers` 默认 6）；短于 `speaker.minSeconds`（0.8s）或几乎静音的片段不参与聚类；字幕和会话显示「说话人A/B」。
-- **疑问句触发**：基于疑问词/引导语/口语碎片启发式判定；手动输入永远可用作兜底。
+- **疑问句触发**：基于疑问词/引导语/口语碎片启发式判定（覆盖显式问号、还是说、聊一下等口语句式，并过滤陈述句/语气词）；手动输入永远可用作兜底。
 
 ---
 
@@ -407,8 +407,9 @@ node scripts/validate-kb.js
 | `asr.rule1MinTrailingSilence` | `2.4` | 端点检测：静音多久切句（秒） |
 | `asr.rule2MinTrailingSilence` | `1.2` | 端点检测：边说边停的静音阈值 |
 | `asr.rule3MinUtteranceLength` | `20` | 端点检测：最长句长阈值 |
-| `asr.senseVoice` | `true` | 是否启用 SenseVoice 终句二次解码（模型不存在时自动跳过） |
+| `asr.senseVoice` | `true` | 是否启用 SenseVoice 终句二次解码（回环与麦克风两路；模型不存在时自动跳过） |
 | `asr.senseVoiceLanguage` | `"zh"` | SenseVoice 语言 |
+| `asr.minFinalRms` | `0.0025` | 终句最低能量（RMS）：低于该值视为静音/底噪并丢弃，防止静音幻觉 |
 | `kb.threshold` | `2.0` | BM25 常规命中分数阈值 |
 | `kb.minCoverage` | `0.4` | 常规命中的查询覆盖率阈值 |
 | `kb.strongThreshold` | `20` | 强匹配分数阈值（容忍口音/错字稀释覆盖率） |
@@ -493,6 +494,7 @@ $env:CP_AUTO_QUIT_MS = "24000"
 |---|---|
 | 启动白屏/报错找不到模型 | 确认 `models/` 下路径与必需文件齐全；查看 `tmp/main.log`；目录名需与 `config.js` 默认一致 |
 | 抓音失败（`capture failed`） | 确认系统有默认播放设备且正在播放声音；Windows 音频权限；某些虚拟机/远程桌面无回环设备 |
+| 回环无声/多题未自动提问 | 确认会议软件（Teams 等）的扬声器与 **Windows 默认输出设备一致**；查看 `tmp/main.log` 是否有 `[capture] audio devicechange`、`loopback track ended/muted`、`capture started (重连:…)`（会自动重连）；确认 `tmp/main.log` 中面试官回环是否有 `[asr] final`（麦克风转写不触发提问）；必要时用手动输入兜底 |
 | 热键无效 | 被其他软件占用时换 `config/local.json` 的 `hotkeys`；确认没有残留旧进程占用单实例（退出按钮 ⏻ 退出） |
 | 没有自动提问/漏触发 | 语音转写有误或句式不在启发式规则内，用底部输入框手动提问兜底 |
 | 始终未命中题库 | 确认 `data/kb.json` 已有数据并启用；用底部输入框输入题面确认 BM25 命中；新问法可手动补 `variants` |
@@ -516,7 +518,8 @@ $env:CP_AUTO_QUIT_MS = "24000"
 - 不要把手机号、邮箱、身份证号、客户机密、内部代码路径等不希望外发的内容写进 `facts.md`、题库答案或 `docs-map.json` 的 summary；
 - 若希望完全本地推理，可将 `llm.baseUrl` 指向本机 OpenAI 兼容服务（如本地部署的模型），但生成质量与延迟取决于本地模型能力；
 - 内容保护（`WDA_EXCLUDEFROMCAPTURE`）与回环采集受 Windows 版本、驱动与会议软件共享方式影响，属尽力而为；请务必先用 Alt+Q 演练应急隐藏；
-- 本地流式小模型对专业术语、口音、沙哑嗓音有误差；已做去重、纠错与二次解码，但关键问题仍建议用手动输入核对；
+- 回环只录 Windows 默认输出设备；若会议软件单独指定其他扬声器或中途切换设备，回环可能无声（已加设备变更/轨道中断自动重连与日志，仍需保证默认设备一致）；
+- 本地流式小模型对专业术语、口音、沙哑嗓音有误差；已做叠字去重、同音纠错、双路 SenseVoice 二次解码与静音门控，但关键问题仍建议用手动输入核对；
 - 自动提问是启发式，可能误触发/漏触发；
 - 声纹只给匿名标签，不支持重叠说话，音色相近可能合并；
 - LLM 生成内容需使用者自行判断与把关；事实诚实依赖你自己维护的 `facts.md` 与题库准确性。

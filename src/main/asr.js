@@ -49,6 +49,11 @@ function resampleLinear(samples, fromRate, toRate) {
   return out;
 }
 
+function isLowInfoHallucination(text) {
+  const core = String(text || '').replace(/[，。？！?!、,.：:；;\s]/g, '');
+  return core.length > 0 && core.length <= 2 && /^[我你他她它咱俺嗯啊哦呃额噢唉诶哈呀吧被了]+$/.test(core);
+}
+
 class AsrEngine {
   constructor(cfg, modelDir, senseVoiceDir, opts) {
     this.cfg = cfg;
@@ -63,6 +68,8 @@ class AsrEngine {
     this.offlineErr = null;
     this.uttBuf = []; // 当前句的音频块（仅供终句二次解码）
     this.uttLen = 0;
+    this.uttEnergy = 0;
+    this.uttPeak = 0;
   }
 
   init() {
@@ -158,9 +165,19 @@ class AsrEngine {
   feed(samples) {
     if (!this.ready) this.init();
     if (!this.stream) this.stream = this.rec.createStream();
-    if (this.uttBuf.length < 400 && samples.length) {
-      this.uttBuf.push(samples.slice());
+    if (samples && samples.length) {
+      if (this.uttBuf.length < 400) this.uttBuf.push(samples.slice());
       this.uttLen += samples.length;
+      let sum = 0;
+      let pk = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        sum += s * s;
+        const a = s < 0 ? -s : s;
+        if (a > pk) pk = a;
+      }
+      this.uttEnergy += sum;
+      if (pk > this.uttPeak) this.uttPeak = pk;
     }
     this.stream.acceptWaveform({ samples, sampleRate: 16000 });
     while (this.rec.isReady(this.stream)) this.rec.decode(this.stream);
@@ -172,29 +189,40 @@ class AsrEngine {
     }
     if (this.rec.isEndpoint(this.stream)) {
       const streamFinal = text.trim();
+      const uttLen = this.uttLen;
+      const uttRms = uttLen > 0 ? Math.sqrt(this.uttEnergy / uttLen) : 0;
+      const uttPeak = this.uttPeak;
       let final = streamFinal;
       let finalSrc = 'stream';
       let offlineMs = 0;
       let uttSamples = null;
-      if (this.uttLen >= 8000) {
+      // 流式未识别出任何文本时不触发 SenseVoice：它在纯静音/低噪上会反复幻觉出「我。」等单字
+      if (streamFinal && uttLen >= 8000) {
         try { uttSamples = this._concatNormalized(this.uttBuf); } catch { uttSamples = null; }
-      }
-      if (this.offline === undefined) this._initOffline();
-      if (this.offline && uttSamples) {
-        const t0 = Date.now();
-        try {
-          const otext = this._decodeOffline(uttSamples);
-          offlineMs = Date.now() - t0;
-          if (otext) { final = otext; finalSrc = 'sensevoice'; }
-        } catch (e) {
-          offlineMs = Date.now() - t0;
-          this.offlineErr = String((e && e.message) || e);
+        if (this.offline === undefined) this._initOffline();
+        if (this.offline && uttSamples) {
+          const t0 = Date.now();
+          try {
+            const otext = this._decodeOffline(uttSamples);
+            offlineMs = Date.now() - t0;
+            if (otext && !(isLowInfoHallucination(otext) && streamFinal !== otext)) {
+              final = otext;
+              finalSrc = 'sensevoice';
+            }
+          } catch (e) {
+            offlineMs = Date.now() - t0;
+            this.offlineErr = String((e && e.message) || e);
+          }
         }
       }
       this.rec.reset(this.stream);
       this.lastPartial = '';
       this.uttBuf = [];
       this.uttLen = 0;
+      this.uttEnergy = 0;
+      this.uttPeak = 0;
+      out.uttRms = uttRms;
+      out.uttPeak = uttPeak;
       if (final) {
         out.final = final;
         out.partial = '';

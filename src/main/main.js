@@ -45,13 +45,28 @@ function isRecentDup(text) {
   return false;
 }
 
+const MIN_FINAL_RMS = typeof cfg.asr?.minFinalRms === 'number' ? cfg.asr.minFinalRms : 0.0025;
+function dropFinalReason(r, cleaned) {
+  if (typeof r.uttRms === 'number' && r.uttRms < MIN_FINAL_RMS) return 'low-energy';
+  const core = String(cleaned || '').replace(/[，。？！?!、,.：:；;\s]/g, '');
+  if (!core) return 'empty-text';
+  if (core.length === 1 && /^[我你他她它咱俺嗯啊哦呃额噢唉诶哈呀吧被了]$/.test(core)) return 'noise-text';
+  return null;
+}
+
 function onMicAudio(f32) {
   if (!micAsr) return;
   try {
     const r = micAsr.feed(f32);
     if (r.final) {
       const cleaned = applyAsrFixes(dedupeAsrText(r.final));
-      dlog('[asr:mic] final:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '');
+      const rmsStr = typeof r.uttRms === 'number' ? (' rms=' + r.uttRms.toFixed(4)) : '';
+      const drop = dropFinalReason(r, cleaned);
+      if (drop) {
+        dlog('[asr:mic] drop final(' + drop + '):', r.final, rmsStr);
+        return;
+      }
+      dlog('[asr:mic] final:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', rmsStr);
       send('asr:final', { text: cleaned, speaker: null, role: 'candidate' });
       session.addUtterance(cleaned, null, 'candidate');
       qa.addTranscript(cleaned, 'candidate');
@@ -72,6 +87,13 @@ function onAudio(f32, source) {
     if (r.partial !== undefined) send('asr:partial', { text: applyAsrFixes(dedupeAsrText(r.partial)) });
     if (r.final) {
       const cleaned = applyAsrFixes(dedupeAsrText(r.final));
+      const rmsStr = typeof r.uttRms === 'number' ? (' rms=' + r.uttRms.toFixed(4)) : '';
+      const drop = dropFinalReason(r, cleaned);
+      if (drop) {
+        dlog('[asr] drop final(' + drop + ')[' + (r.finalSrc || 'stream') + ']:', r.final, rmsStr);
+        send('asr:no-question', { text: '', dropped: drop });
+        return;
+      }
       let spk = null;
       let spkSim = null;
       const textCore = cleaned.replace(/[，。？！,.?!、\s]/g, '');
@@ -79,7 +101,7 @@ function onAudio(f32, source) {
         const sres = speakerTracker.assign(r.uttSamples);
         if (sres) { spk = sres.label; spkSim = sres.sim; }
       }
-      dlog('[asr] final[' + (r.finalSrc || 'stream') + (r.offlineMs ? ' ' + r.offlineMs + 'ms' : '') + ']:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', spk ? ('| 说话人' + spk + (spkSim != null ? ' sim=' + spkSim.toFixed(2) : '')) : '');
+      dlog('[asr] final[' + (r.finalSrc || 'stream') + (r.offlineMs ? ' ' + r.offlineMs + 'ms' : '') + ']:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', rmsStr, spk ? ('| 说话人' + spk + (spkSim != null ? ' sim=' + spkSim.toFixed(2) : '')) : '');
       if (r.finalSrc === 'sensevoice' && r.streamFinal && r.streamFinal !== r.final) dlog('[asr]   stream文本:', r.streamFinal);
       send('asr:final', { text: cleaned, speaker: spk, role: 'interviewer' });
       session.addUtterance(cleaned, spk, 'interviewer');
@@ -197,13 +219,16 @@ app.whenReady().then(() => {
   config.writeTemplateIfMissing();
   kb = new KB(path.join(ROOT, cfg.paths.kbFile));
   session = new Session(path.join(ROOT, cfg.paths.sessionsDir));
-  asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), path.join(ROOT, cfg.paths.senseVoiceDir || 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'));
-  micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), '', { disableOffline: true });
+  const svDir = path.join(ROOT, cfg.paths.senseVoiceDir || 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17');
+  asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir);
+  micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir);
   speakerTracker = new SpeakerTracker(cfg, path.join(ROOT, cfg.paths.speakerModel || 'models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'));
   setTimeout(() => {
     try {
       const ok = asr.hasOffline();
       dlog('[asr] senseVoice=', ok, asr.offlineInitMs ? asr.offlineInitMs + 'ms' : '', asr.offlineErr || '');
+      const micSv = micAsr.hasOffline();
+      dlog('[asr] mic senseVoice=', micSv, micAsr.offlineInitMs ? micAsr.offlineInitMs + 'ms' : '', micAsr.offlineErr || '');
       const spOk = speakerTracker.available();
       dlog('[speaker] model=', spOk, speakerTracker.initMs ? speakerTracker.initMs + 'ms' : '', speakerTracker.err || '');
       try { micAsr.init(); dlog('[asr] mic engine ready', micAsr.initMs + 'ms'); } catch (e) { dlog('[asr] mic engine error', String(e && e.message || e)); }

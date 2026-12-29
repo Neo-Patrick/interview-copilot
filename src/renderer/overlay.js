@@ -50,8 +50,15 @@ async function refreshState() {
 }
 
 window.updateCaptureStatus = (st, detail) => {
+  const prev = state.captureState;
   state.captureState = st;
-  if (st === 'live') { state.captureText = '收音中'; setDot('live'); els.liveText.textContent = els.liveText.textContent === '等待收音…' ? '…' : els.liveText.textContent; }
+  if (st === 'live') {
+    state.captureText = '收音中';
+    setDot('live');
+    if (prev === 'error' || prev === 'init' || els.liveText.textContent === '等待收音…' || els.liveText.textContent.startsWith('抓音失败')) {
+      els.liveText.textContent = '…';
+    }
+  }
   else if (st === 'paused') { state.captureText = '已暂停'; setDot('paused'); }
   else if (st === 'error') { state.captureText = '抓音失败'; setDot('error'); els.liveText.textContent = '抓音失败：' + (detail || '') + '（可手动输入提问）'; }
   renderStatus();
