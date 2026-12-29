@@ -12,6 +12,7 @@ data/kb.json
 data/facts.md
 data/docs-map.json
 data/asr-fixes.json
+data/asr-cloud-context.txt
 data/profile/*
 data/kb-*.json
 data/kb-archive/

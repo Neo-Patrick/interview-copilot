@@ -10,6 +10,7 @@ const { dedupeAsrText, applyAsrFixes } = require('./asr-text');
 const { looksLikeQuestion } = require('./question-detect');
 const { QA } = require('./qa');
 const { Session } = require('./sessions');
+const { CloudAsr } = require('./asr-cloud');
 
 const ROOT = config.ROOT;
 const cfg = config.load();
@@ -22,7 +23,7 @@ function dlog(...args) {
 }
 
 let win = null;
-let paused = false;
+let paused = !process.env.CP_FEED_WAV; // 默认启动即暂停（不连云端、不处理音频）；CP_FEED_WAV 联调时自动开始
 let asrErrLogged = false;
 
 let session = null;
@@ -33,9 +34,217 @@ let micAsr = null;
 let micErrLogged = false;
 let speakerTracker = null;
 let lastAuto = { text: '', at: 0 };
+let cloudAsr = null;
+let cloudUsable = false;
+let cloudReady = false;
+let cloudActive = false;
+let cloudSuppressUntilSpeech = false;
+let cloudDetail = '';
+let localSpeechActive = false;
+let lastLocalSpeaker = { label: null, sim: null, at: 0 };
+let lastFinalGuard = { norm: '', at: 0 };
+let engineNotifyKey = '';
+let pendingLocalFinal = null;
+let cloudIgnoreFinalUntil = 0;
+let cloudLocalSuppressUntil = 0;
+let lastCloudActivityAt = 0;
 
 function send(ch, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(ch, payload);
+}
+
+function normalizeAsrText(raw) {
+  return applyAsrFixes(dedupeAsrText(raw));
+}
+
+function notifyEngine(detail) {
+  if (typeof detail === 'string') cloudDetail = detail;
+  const mode = cloudActive ? 'cloud' : 'local';
+  const key = mode + '|' + cloudUsable + '|' + cloudDetail;
+  if (key === engineNotifyKey) return;
+  engineNotifyKey = key;
+  const label = cloudActive ? '云端' : (cloudUsable ? '本地兜底' : '本地');
+  dlog('[asr:engine]', label, cloudDetail ? '(' + cloudDetail + ')' : '', 'ready=' + cloudReady);
+  send('asr:engine', { mode, cloudEnabled: cloudUsable, detail: cloudDetail });
+}
+
+function loadCloudContextText(cc) {
+  try {
+    if (!cc || !cc.contextFile) return '';
+    const p = path.isAbsolute(cc.contextFile) ? cc.contextFile : path.join(ROOT, cc.contextFile);
+    return fs.readFileSync(p, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/#.*$/, '').trim())
+      .filter(Boolean)
+      .join('，')
+      .slice(0, 400);
+  } catch { return ''; }
+}
+
+function handleInterviewerFinal(rawText, opts) {
+  opts = opts || {};
+  const source = opts.source || 'local';
+  const cleaned = opts.cleaned !== undefined ? opts.cleaned : normalizeAsrText(rawText);
+  if (!cleaned) return false;
+  const norm = cleaned.replace(/\s+/g, '');
+  if (norm && lastFinalGuard.norm === norm && Date.now() - lastFinalGuard.at < 4000) {
+    dlog('[asr] skip duplicate final(' + source + '):', cleaned);
+    return false;
+  }
+  lastFinalGuard = { norm, at: Date.now() };
+  let spk = opts.speaker || null;
+  let spkSim = opts.spkSim != null ? opts.spkSim : null;
+  if (!spk && source === 'cloud' && lastLocalSpeaker.label && Date.now() - lastLocalSpeaker.at < 60000) {
+    spk = lastLocalSpeaker.label;
+    spkSim = lastLocalSpeaker.sim;
+  }
+  if (source === 'cloud') {
+    dlog('[asr:cloud] final:', rawText, cleaned !== rawText ? ('=> ' + cleaned) : '', spk ? ('| 说话人' + spk + (spkSim != null ? ' sim=' + spkSim.toFixed(2) : '')) : '');
+  }
+  send('asr:final', { text: cleaned, speaker: spk, role: 'interviewer' });
+  session.addUtterance(cleaned, spk, 'interviewer');
+  qa.addTranscript(cleaned, 'interviewer');
+  if ((looksLikeQuestion(rawText) || looksLikeQuestion(cleaned)) && !isRecentDup(cleaned)) {
+    dlog('[qa] auto-question:', cleaned);
+    qa.ask(cleaned, 'auto');
+  } else {
+    send('asr:no-question', { text: cleaned });
+  }
+  return true;
+}
+
+function maybeActivateCloud(reason, opts) {
+  if (!cloudReady || cloudActive) return;
+  if (localSpeechActive) return;
+  cloudActive = true;
+  cloudIgnoreFinalUntil = 0;
+  cloudLocalSuppressUntil = 0;
+  lastCloudActivityAt = Date.now();
+  cloudSuppressUntilSpeech = !!(opts && opts.suppress);
+  dlog('[asr:cloud] active primary (reason=' + reason + (cloudSuppressUntilSpeech ? ', suppress until next speech' : '') + '); local standby');
+  notifyEngine('云端识别中');
+}
+
+function emitLocalFallbackFinal(p, tag) {
+  if (!p || p.emitted) return;
+  p.emitted = true;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  dlog('[asr] final(本地兜底' + (tag ? ':' + tag : '') + ')[' + (p.src || 'stream') + ']:', p.rawFinal, p.cleaned !== p.rawFinal ? ('=> ' + p.cleaned) : '', p.rmsStr || '', p.speaker ? ('| 说话人' + p.speaker + (p.spkSim != null ? ' sim=' + p.spkSim.toFixed(2) : '')) : '');
+  handleInterviewerFinal(p.rawFinal, { source: 'local', cleaned: p.cleaned, speaker: p.speaker, spkSim: p.spkSim });
+}
+
+function clearPendingLocalFinal(reason) {
+  if (!pendingLocalFinal) return;
+  const p = pendingLocalFinal;
+  pendingLocalFinal = null;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  if (!p.emitted) dlog('[asr:cloud] cloud final arrived; drop held local final (' + (reason || '') + '):', p.cleaned.slice(0, 60));
+}
+
+function flushPendingLocalFinal(reason) {
+  if (!pendingLocalFinal) return;
+  const p = pendingLocalFinal;
+  pendingLocalFinal = null;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  if (p.emitted) return;
+  cloudIgnoreFinalUntil = Date.now() + 2500;
+  emitLocalFallbackFinal(p, reason || 'flush');
+}
+
+function checkPendingLocalFallback() {
+  const p = pendingLocalFinal;
+  if (!p || p.emitted) return;
+  const now = Date.now();
+  const rawDelay = cfg.asr && cfg.asr.cloud ? cfg.asr.cloud.localFallbackDelayMs : 2500;
+  const delay = Number(rawDelay) > 0 ? Number(rawDelay) : 2500;
+  const rawGrace = cfg.asr && cfg.asr.cloud ? cfg.asr.cloud.cloudActivityGraceMs : 2500;
+  const grace = Number(rawGrace) > 0 ? Number(rawGrace) : 2500;
+  const age = now - (p.startedAt || now);
+  const quiet = now - lastCloudActivityAt;
+  if (cloudActive && quiet < grace && age < 12000) {
+    const wait = Math.max(200, Math.min(1000, grace - quiet + 100));
+    p.timer = setTimeout(checkPendingLocalFallback, wait);
+    return;
+  }
+  if (cloudActive && age < delay) {
+    p.timer = setTimeout(checkPendingLocalFallback, Math.max(100, delay - age));
+    return;
+  }
+  pendingLocalFinal = null;
+  p.timer = null;
+  cloudIgnoreFinalUntil = Date.now() + 2500;
+  emitLocalFallbackFinal(p, 'cloud silent ' + age + 'ms');
+}
+
+function scheduleLocalFallback(p) {
+  if (pendingLocalFinal) flushPendingLocalFinal('superseded');
+  const rawDelay = cfg.asr && cfg.asr.cloud ? cfg.asr.cloud.localFallbackDelayMs : 2500;
+  const ms = Number(rawDelay) > 0 ? Number(rawDelay) : 2500;
+  p.emitted = false;
+  p.startedAt = Date.now();
+  p.timer = setTimeout(checkPendingLocalFallback, ms);
+  pendingLocalFinal = p;
+}
+
+function setupCloudAsr() {
+  const cc = cfg.asr.cloud || {};
+  cloudUsable = !!(cc.enabled && String(cc.apiKey || '').trim());
+  const contextText = loadCloudContextText(cc);
+  cloudAsr = new CloudAsr({ ...cc, contextText }, {
+    onLog: (...args) => dlog('[asr:cloud]', ...args),
+    onState: (st) => {
+      if (st.state === 'local' || st.state === 'disabled') {
+        if (cloudReady || cloudActive) dlog('[asr:cloud] fallback to local:', st.detail || st.state);
+        flushPendingLocalFinal('cloud offline');
+        cloudReady = false;
+        cloudActive = false;
+        cloudSuppressUntilSpeech = false;
+        notifyEngine(cloudUsable ? ('本地兜底' + (st.detail ? ':' + st.detail : '')) : '本地');
+      } else if (st.state === 'stopped') {
+        clearPendingLocalFinal('stopped');
+        cloudReady = false;
+        cloudActive = false;
+        cloudSuppressUntilSpeech = false;
+        notifyEngine(cloudUsable ? '本地兜底' : '本地');
+      } else if (st.state === 'connecting') {
+        if (cloudActive) { cloudActive = false; cloudReady = false; notifyEngine('云端重连中'); }
+      }
+    },
+    onReady: () => {
+      cloudReady = true;
+      lastCloudActivityAt = Date.now();
+      dlog('[asr:cloud] ready; current local speech active=', localSpeechActive);
+      maybeActivateCloud('ready');
+      notifyEngine();
+    },
+    onPartial: (p) => {
+      lastCloudActivityAt = Date.now();
+      if (!cloudActive || cloudSuppressUntilSpeech) return;
+      const cleaned = normalizeAsrText(p && p.text || '');
+      if (cleaned) send('asr:partial', { text: cleaned });
+    },
+    onFinal: (p) => {
+      lastCloudActivityAt = Date.now();
+      if (!cloudActive) return;
+      if (cloudSuppressUntilSpeech) {
+        dlog('[asr:cloud] ignore suppressed final:', String((p && p.text) || '').slice(0, 40));
+        return;
+      }
+      if (Date.now() < cloudIgnoreFinalUntil) {
+        dlog('[asr:cloud] ignore late final (local fallback already emitted):', String((p && p.text) || '').slice(0, 40));
+        return;
+      }
+      clearPendingLocalFinal('cloud final');
+      const cooldown = Number(cfg.asr && cfg.asr.cloud && cfg.asr.cloud.localFinalCooldownMs);
+      cloudLocalSuppressUntil = Date.now() + (cooldown > 0 ? cooldown : 1800);
+      handleInterviewerFinal((p && p.text) || '', { source: 'cloud' });
+    },
+    onError: () => {},
+  });
+  if (cc.enabled && !cloudUsable) dlog('[asr:cloud] enabled=true but apiKey is empty; using local ASR');
+  dlog('[asr:cloud] enabled=', !!cc.enabled, 'usable=', cloudUsable, 'model=', cc.model || '', 'contextChars=', contextText.length);
+  if (cc.enabled && !paused) cloudAsr.start();
+  notifyEngine(paused ? 'paused' : '');
 }
 
 function isRecentDup(text) {
@@ -84,16 +293,20 @@ function onAudio(f32, source) {
   if (source === 'mic') { onMicAudio(f32); return; }
   try {
     const r = asr.feed(f32);
-    if (r.partial !== undefined) send('asr:partial', { text: applyAsrFixes(dedupeAsrText(r.partial)) });
+    if (cloudAsr) cloudAsr.push(f32);
+    if (r.partial !== undefined) {
+      const hasPartial = !!String(r.partial || '').trim();
+      localSpeechActive = hasPartial;
+      if (cloudActive && hasPartial && cloudSuppressUntilSpeech) {
+        cloudSuppressUntilSpeech = false;
+        dlog('[asr:cloud] next utterance started; enable cloud output');
+      }
+      if (!cloudActive && r.partial) send('asr:partial', { text: normalizeAsrText(r.partial) });
+    }
     if (r.final) {
-      const cleaned = applyAsrFixes(dedupeAsrText(r.final));
+      const cleaned = normalizeAsrText(r.final);
       const rmsStr = typeof r.uttRms === 'number' ? (' rms=' + r.uttRms.toFixed(4)) : '';
       const drop = dropFinalReason(r, cleaned);
-      if (drop) {
-        dlog('[asr] drop final(' + drop + ')[' + (r.finalSrc || 'stream') + ']:', r.final, rmsStr);
-        send('asr:no-question', { text: '', dropped: drop });
-        return;
-      }
       let spk = null;
       let spkSim = null;
       const textCore = cleaned.replace(/[，。？！,.?!、\s]/g, '');
@@ -101,18 +314,34 @@ function onAudio(f32, source) {
         const sres = speakerTracker.assign(r.uttSamples);
         if (sres) { spk = sres.label; spkSim = sres.sim; }
       }
-      dlog('[asr] final[' + (r.finalSrc || 'stream') + (r.offlineMs ? ' ' + r.offlineMs + 'ms' : '') + ']:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', rmsStr, spk ? ('| 说话人' + spk + (spkSim != null ? ' sim=' + spkSim.toFixed(2) : '')) : '');
-      if (r.finalSrc === 'sensevoice' && r.streamFinal && r.streamFinal !== r.final) dlog('[asr]   stream文本:', r.streamFinal);
-      send('asr:final', { text: cleaned, speaker: spk, role: 'interviewer' });
-      session.addUtterance(cleaned, spk, 'interviewer');
-      qa.addTranscript(cleaned, 'interviewer');
-      // 疑问判定同时看原始文本与去重文本，避免「说说」类触发词被折叠后漏检
-      if ((looksLikeQuestion(r.final) || looksLikeQuestion(cleaned)) && !isRecentDup(cleaned)) {
-        dlog('[qa] auto-question:', cleaned);
-        qa.ask(cleaned, 'auto');
+      if (!drop && spk) lastLocalSpeaker = { label: spk, sim: spkSim, at: Date.now() };
+      localSpeechActive = false;
+      if (drop) {
+        dlog('[asr] drop final(' + drop + ')[' + (r.finalSrc || 'stream') + ']:', r.final, rmsStr);
+        if (!cloudActive) send('asr:no-question', { text: '', dropped: drop });
+      } else if (cloudActive) {
+        if (Date.now() < cloudLocalSuppressUntil) {
+          dlog('[asr] ignore local final shortly after cloud final:', cleaned.slice(0, 80), rmsStr);
+        } else {
+          dlog('[asr] local final held (cloud active)[' + (r.finalSrc || 'stream') + ']:', cleaned.slice(0, 80), rmsStr);
+          scheduleLocalFallback({
+            rawFinal: r.final,
+            cleaned,
+            speaker: spk,
+            spkSim,
+            src: r.finalSrc,
+            rmsStr,
+          });
+        }
       } else {
-        send('asr:no-question', { text: cleaned });
+        dlog('[asr] final[' + (r.finalSrc || 'stream') + (r.offlineMs ? ' ' + r.offlineMs + 'ms' : '') + ']:', r.final, cleaned !== r.final ? ('=> ' + cleaned) : '', rmsStr, spk ? ('| 说话人' + spk + (spkSim != null ? ' sim=' + spkSim.toFixed(2) : '')) : '');
+        if (r.finalSrc === 'sensevoice' && r.streamFinal && r.streamFinal !== r.final) dlog('[asr]   stream文本:', r.streamFinal);
+        handleInterviewerFinal(r.final, { source: 'local', cleaned, speaker: spk, spkSim });
       }
+    }
+    if (r.endpoint) {
+      localSpeechActive = false;
+      if (cloudReady && !cloudActive) maybeActivateCloud('after-local-utterance', { suppress: true });
     }
   } catch (e) {
     if (!asrErrLogged) {
@@ -178,9 +407,25 @@ function registerHotkeys() {
     send('ui:focus-input');
   });
   reg(hk.pause || 'Alt+P', () => {
-    paused = !paused;
-    send('asr:state', { paused });
+    setPaused(!paused);
   });
+}
+
+function setPaused(next) {
+  paused = !!next;
+  if (paused) {
+    flushPendingLocalFinal('paused');
+    if (cloudAsr) cloudAsr.stop();
+    cloudReady = false;
+    cloudActive = false;
+    cloudSuppressUntilSpeech = false;
+    localSpeechActive = false;
+    notifyEngine('paused');
+  } else {
+    if (cloudUsable && cloudAsr) cloudAsr.start();
+    notifyEngine(cloudUsable ? '本地兜底:连接中' : '本地');
+  }
+  send('asr:state', { paused });
 }
 
 // 仅用于联调：CP_FEED_WAV=path 时按实时节奏喂 wav，替代回环音频
@@ -256,6 +501,8 @@ app.whenReady().then(() => {
     send(ch, payload);
   });
 
+  setupCloudAsr();
+
   // 系统内录：getDisplayMedia → loopback 音频
   // 允许麦克风/回环/媒体权限（本机个人工具）
   const ALLOW_PERMS = new Set(['media', 'audioCapture', 'videoCapture', 'display-capture', 'displayCapture', 'speaker-selection']);
@@ -274,7 +521,7 @@ app.whenReady().then(() => {
   });
 
   ipcMain.on('audio:chunk', (_e, f32, source) => { if (!paused) onAudio(f32, source || 'loop'); });
-  ipcMain.on('toggle-pause', () => { paused = !paused; send('asr:state', { paused }); });
+  ipcMain.on('toggle-pause', () => { setPaused(!paused); });
   ipcMain.on('window:hide', () => { if (win) win.hide(); });
   ipcMain.on('app:quit', () => app.quit());
   ipcMain.on('audio:status', (_e, s) => dlog('[capture]', s));
@@ -294,18 +541,22 @@ app.whenReady().then(() => {
     factsLen: (() => { try { return fs.readFileSync(path.join(ROOT, cfg.paths.factsFile), 'utf8').length; } catch { return 0; } })(),
     asrModel: path.basename(cfg.paths.modelDir),
     asrSecondPass: asr.hasOffline(),
+    asrEngine: { mode: cloudActive ? 'cloud' : 'local', cloudEnabled: cloudUsable, detail: cloudDetail },
     speakerEnabled: speakerTracker ? speakerTracker.available() : false,
     micEnabled: cfg.capture ? cfg.capture.mic !== false : true,
+    paused,
     devFeed: !!process.env.CP_FEED_WAV,
   }));
 
   Menu.setApplicationMenu(null);
   createWindow();
-  dlog('[app] window created, llmConfigured=', !!cfg.llm.apiKey, 'kb=', kb.items.length, 'feed=', process.env.CP_FEED_WAV || '');
+  dlog('[app] window created, llmConfigured=', !!cfg.llm.apiKey, 'kb=', kb.items.length, 'paused=', paused, 'feed=', process.env.CP_FEED_WAV || '');
   registerHotkeys();
   if (process.env.CP_AUTO_QUIT_MS) setTimeout(() => app.quit(), Number(process.env.CP_AUTO_QUIT_MS));
   win.webContents.once('did-finish-load', () => {
     dlog('[app] renderer loaded');
+    send('asr:state', { paused });
+    send('asr:engine', { mode: cloudActive ? 'cloud' : 'local', cloudEnabled: cloudUsable, detail: cloudDetail });
     setTimeout(startDevFeed, 1200);
   });
 
@@ -315,4 +566,5 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  try { if (cloudAsr) cloudAsr.stop(); } catch {}
 });

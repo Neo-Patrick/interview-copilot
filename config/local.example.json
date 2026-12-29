@@ -2,6 +2,25 @@
   "llm": {
     "baseUrl": "https://api.deepseek.com",
     "apiKey": "",
-    "model": "deepseek-chat"
+    "model": "deepseek-flash",
+    "extraBody": {
+      "thinking": {
+        "type": "disabled"
+      }
+    }
+  },
+  "asr": {
+    "cloud": {
+      "enabled": false,
+      "provider": "dashscope",
+      "apiKey": "",
+      "baseUrl": "",
+      "workspaceId": "",
+      "region": "cn-beijing",
+      "model": "fun-asr-realtime",
+      "contextFile": "data/asr-cloud-context.txt",
+      "vocabularyId": "",
+      "maxSentenceSilenceMs": 1300
+    }
   }
 }

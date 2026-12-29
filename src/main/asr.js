@@ -223,6 +223,7 @@ class AsrEngine {
       this.uttPeak = 0;
       out.uttRms = uttRms;
       out.uttPeak = uttPeak;
+      out.endpoint = true;
       if (final) {
         out.final = final;
         out.partial = '';

@@ -1,5 +1,5 @@
 // 双路采集：系统回环（远端/面试官）+ 麦克风（本人/候选人）→ 16k 单声道 PCM → 3200 样本块
-// 说明：音频只在内存用于本地识别，不落盘、不外发
+// 说明：采集端只在内存处理、不落盘；是否外发由主进程按云端 ASR 配置决定（仅回环音频可上传，麦克风始终本地）
 (async function startCapture() {
   const report = (st, detail) => { if (window.updateCaptureStatus) window.updateCaptureStatus(st, detail); };
   let state = null;

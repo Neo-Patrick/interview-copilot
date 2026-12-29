@@ -9,7 +9,9 @@ const DEFAULTS = {
   llm: {
     baseUrl: 'https://api.deepseek.com',
     apiKey: '',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
+    // 附加到 Chat Completions 请求体的参数；DeepSeek 显式模型默认会思考，这里关闭以保证面试提词首字速度
+    extraBody: { thinking: { type: 'disabled' } },
     temperature: 0.3,
     maxTokens: 800,
   },
@@ -23,6 +25,26 @@ const DEFAULTS = {
     senseVoiceLanguage: 'zh',
     // 终句最低能量（RMS）：低于该值视为静音/底噪，丢弃终句，避免无声音时出现识别幻觉
     minFinalRms: 0.0025,
+    // 云端流式 ASR（方案 A：云端为主 + 本地热备兜底）；仅上传回环面试官音频
+    cloud: {
+      enabled: false,
+      provider: 'dashscope',
+      apiKey: '',
+      baseUrl: '',                                        // 如 wss://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference；或填 https host / 主机名
+      workspaceId: '',                                    // 未填 baseUrl 时可用业务空间 ID 拼接
+      region: 'cn-beijing',
+      model: 'fun-asr-realtime',                          // 或 paraformer-realtime-v2
+      contextFile: 'data/asr-cloud-context.txt',          // 领域术语上下文（fun-asr-realtime 专用，≤400 字）
+      vocabularyId: '',                                   // 可选：预编译热词列表 ID
+      maxSentenceSilenceMs: 1300,
+      connectTimeoutMs: 8000,
+      retryMaxMs: 30000,
+      localFallbackDelayMs: 2500,                         // 云端已连接但迟迟没给终句时，用本地终句兜底的等待时长
+      cloudActivityGraceMs: 2500,                         // 云端近期仍有 partial/final 活动时，推迟本地兜底判定
+      localFinalCooldownMs: 1800,                         // 云端终句后短暂忽略本地终句，避免云端/本地切句不同造成重复
+      wsPingIntervalMs: 15000,
+      wsPongTimeoutMs: 45000,
+    },
   },
   kb: {
     // 命中判定：常规 (score>=threshold 且 coverage>=minCoverage)
@@ -85,6 +107,11 @@ function load() {
   }
   const cfg = mergeDeep(DEFAULTS, fileCfg);
   if (!cfg.llm.apiKey && process.env.DEEPSEEK_API_KEY) cfg.llm.apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!cfg.asr.cloud.apiKey && process.env.DASHSCOPE_API_KEY) cfg.asr.cloud.apiKey = process.env.DASHSCOPE_API_KEY;
+  if (!cfg.asr.cloud.baseUrl && process.env.DASHSCOPE_BASE_URL) cfg.asr.cloud.baseUrl = process.env.DASHSCOPE_BASE_URL;
+  if (process.env.CP_CLOUD_ASR_BASE_URL) cfg.asr.cloud.baseUrl = process.env.CP_CLOUD_ASR_BASE_URL;
+  if (process.env.CP_CLOUD_ASR_ENABLED === '1') cfg.asr.cloud.enabled = true;
+  if (process.env.CP_CLOUD_ASR_MODEL) cfg.asr.cloud.model = process.env.CP_CLOUD_ASR_MODEL;
   return cfg;
 }
 

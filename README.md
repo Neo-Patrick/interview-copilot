@@ -1,8 +1,9 @@
 # interview-copilot
 
-Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路采集 → 本地流式 ASR → 疑问句识别 → 题库优先命中 / OpenAI 兼容 LLM 兜底 → 置顶浮窗仅本机展示**。
+Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路采集 → 本地流式 ASR（可选云端 ASR 为主 + 本地热备）→ 疑问句识别 → 题库优先命中 / OpenAI 兼容 LLM 兜底 → 置顶浮窗仅本机展示**。
 
-- 音频只在内存中处理，不落盘、不出本机；
+- 音频只在内存中处理，不落盘；**默认只用本地识别**，开启可选云端 ASR 后仅回环面试官音频发送至所配置的云服务，麦克风仍只在本地处理；
+- **启动默认暂停**（不处理音频、不建立云端任务），按 `Alt+P` 或点 ▶ 后才开始收音；
 - 题库命中直接展示原文并流式生成口语融合版；未命中用去敏事实材料由大模型生成；
 - 支持四类题库（固定口径 / 纯项目事实 / 八股结合项目 / 纯知识题现场生成）、追问语境补全、话题锚点、逐句声纹说话人区分；
 - 个性化数据（题库、事实卡、文档地图、简历材料）默认不入库，本 README 给出**从零生成自己数据**的完整可复现方法。
@@ -33,6 +34,7 @@ Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路�
 
 - **双路采集**：系统回环抓会议远端声音（标「面试官」/说话人 A/B/C），麦克风抓本人声音（标「我：」，只进入对话上下文，不触发提问）；回环轨道中断/设备切换时自动重连。
 - **本地流式 ASR**：`sherpa-onnx-node` + 流式双语 zipformer int8；两路终句均支持 SenseVoice int8 二次解码（可关闭），提高沙哑/鼻音/快语速下准确率。
+- **可选云端 ASR**：支持阿里云百炼 DashScope 实时语音识别（默认 `fun-asr-realtime`，可改 `paraformer-realtime-v2`），采用「云端流式为主 + 本地引擎热备自动兜底」；仅回环面试官音频上云，云端异常自动切回本地；关闭时完全本地运行。
 - **识别增强**：叠字去重（保护「说说/讲讲/谢谢」等正常叠词）、同音纠错词典（`data/asr-fixes.json`）、音频峰值归一、空静音/低能量终句门控（避免无声时幻觉出「我」等单字）、回环断流自动重连。
 - **说话人区分（可选）**：逐句声纹 embedding 与质心余弦相似度聚类，匿名标签 A/B/C。
 - **三层问答管线**：
@@ -50,6 +52,7 @@ Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路�
 - Windows 11 x64
 - Node.js 22.12+ 与 npm（本项目开发时使用 Node 22.23 / npm 10.9；Electron 45 依赖要求 Node 22.12+）
 - 可访问大模型 API 的网络（默认 DeepSeek；也可填任意 OpenAI 兼容服务；不配 Key 时仅题库 BM25 链路可用）
+- 使用可选云端 ASR 时，还需可访问所配置的实时语音服务（默认阿里云百炼 DashScope）
 - 建议有可用的扬声器/耳机与麦克风
 
 ---
@@ -71,13 +74,14 @@ npm run init-data
 
 # 5. 编辑 config/local.json，填入你的 LLM apiKey（不配也可以先跑题库链路：
 #    fixed / project / mix 的 BM25 直中仍可用；knowledge 题与 AI 融合版/兜底生成需要 Key）
-#    也可用环境变量 DEEPSEEK_API_KEY
+#    默认模型 deepseek-flash + extraBody 关闭思考模式；也可用环境变量 DEEPSEEK_API_KEY
+#    需要更高准确率时再按「云端流式 ASR（可选）」配置 asr.cloud
 
 # 6. 启动（或直接双击 start.bat）
 npm start
 ```
 
-启动后屏幕正中弹出浮窗，自动开始回环收音；底部输入框可以手动输入问题。第一次使用建议按 README 的「个性化数据生成方法」把示例数据替换成自己的资料。
+启动后屏幕正中弹出浮窗，**默认处于暂停状态**（状态点黄色=已暂停；不处理音频、不建立云端连接）；按 `Alt+P` 或点标题栏 ▶ 后才开始回环收音并启用所配置的 ASR（状态点绿色=收音中）。底部输入框可以手动输入问题。第一次使用建议按 README 的「个性化数据生成方法」把示例数据替换成自己的资料。
 
 没有真实数据时，示例数据包含 4 条虚构题（fixed / project / mix / knowledge 各 1 条），可以先用它熟悉界面和链路。
 
@@ -128,10 +132,11 @@ curl.exe -L -o models\3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onn
 | `data/docs-map.json` | 话题锚点索引：id / title / summary，用于语境补全与话题定位 | **是**（仅摘要行） | 步骤 3 生成 |
 | `data/kb.json` | 四类题库：fixed / project / mix / knowledge | 命中时发送答案或提纲 | 步骤 4~7 生成/合并 |
 | `data/asr-fixes.json` | ASR 同音纠错词典（可选） | 否 | 步骤 8 维护 |
+| `data/asr-cloud-context.txt` | 可选：云端 ASR 领域术语上下文（≤400 字，单行） | 仅开启云端 ASR 时发给云 ASR | 按需手工创建 |
 | `config/local.json` | API Key、模型、阈值、快捷键 | 仅 API Key 作为请求头 | 从示例复制后填写 |
 | `data/sessions/` | 每次会话的转写与问答记录（文本） | 否 | 应用运行时生成 |
 
-> **隐私底线**：`facts.md`、题库答案、`knowledge` 提纲、文档地图摘要与最近对话文本会发送给你配置的大模型服务；音频永远只在本地内存处理。请按你的隐私要求对 `facts.md` 与题库去敏。
+> **隐私底线**：`facts.md`、题库答案、`knowledge` 提纲、文档地图摘要与最近对话文本会发送给你配置的大模型服务；音频默认只在本地内存处理，开启云端 ASR 后仅回环面试官音频发送至所配置的语音服务（麦克风不上传）。请按你的隐私要求对 `facts.md` 与题库去敏。
 
 ### 生成顺序总览
 
@@ -355,12 +360,21 @@ node scripts/validate-kb.js
   "llm": {
     "baseUrl": "https://api.deepseek.com",
     "apiKey": "sk-你的Key",
-    "model": "deepseek-chat"
+    "model": "deepseek-flash",
+    "extraBody": { "thinking": { "type": "disabled" } }
+  },
+  "asr": {
+    "cloud": {
+      "enabled": false,
+      "provider": "dashscope",
+      "apiKey": "",
+      "model": "fun-asr-realtime"
+    }
   }
 }
 ```
 
-`apiKey` 留空时可用环境变量 `DEEPSEEK_API_KEY`。`config/local.json` 已被 `.gitignore` 忽略，**不要提交**。
+`llm.apiKey` 留空时可用环境变量 `DEEPSEEK_API_KEY`；`asr.cloud.apiKey` 留空时可用 `DASHSCOPE_API_KEY`。`config/local.json` 已被 `.gitignore` 忽略，**不要提交**。开启云端 ASR 的完整字段与数据边界见下文「云端流式 ASR（可选）」与「配置说明」。
 
 ---
 
@@ -368,12 +382,13 @@ node scripts/validate-kb.js
 
 | 操作 | 说明 |
 |---|---|
+| 启动状态 | 默认暂停（状态点黄色=已暂停；不处理音频、不建立云端任务）；按 `Alt+P` 或点 ▶ 恢复收音 |
 | 自动提词 | 回环 ASR 切句 → 疑问句启发式触发 → 检索与问答流水线；自动问题与手动问题共用同一管线 |
 | 手动提问 | 底部输入框打字 + 回车；Alt+H 聚焦；也支持点击「相关」候选胶囊直接提问 |
 | 题库 | 顶部「题库」标签：搜索、编辑、启用/停用、新增、删除；改动即时落盘 `data/kb.json` |
-| 热键 | `Alt+Q` 打开/关闭浮窗（应急隐藏）· `Alt+H` 聚焦输入框 · `Alt+P` 暂停/继续收音 |
+| 热键 | `Alt+Q` 打开/关闭浮窗（应急隐藏）· `Alt+H` 聚焦输入框 · `Alt+P` 暂停/继续收音（启动默认暂停） |
 | 透明度按钮 ◐ | 每次启动默认 标准 0.68；点击在 标准 0.68 ↔ 不透明 1.0 之间切换（不持久化） |
-| 暂停按钮 ⏸ | 等价 Alt+P（暂停期间丢弃音频块，不识别） |
+| 暂停按钮 ▶/⏸ | 等价 Alt+P（启动默认暂停；暂停期间丢弃音频块、不识别、关闭云端任务；恢复时才建立云端连接） |
 | 隐藏按钮 ✕ | 隐藏浮窗（用 Alt+Q 呼出；进程继续运行） |
 | 退出按钮 ⏻ | 退出程序；单实例锁：重复双击 start.bat 只会唤起现有窗口 |
 
@@ -383,12 +398,25 @@ node scripts/validate-kb.js
 
 - **系统回环**：`getDisplayMedia({ video: true, audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false } })` → 16k 单声道 → 流式 ASR。回环只包含系统播放的声音（会议远端）；请使用扬声器或耳机并确认系统默认输出设备。回环仅录 **Windows 默认输出设备**，若会议软件单独指定了其他扬声器可能无声，请保持两者一致。监听 `devicechange`、轨道 `ended/muted` 及每 3 秒轮询 `ended`，会自动重新申请回环并记录 `[capture] audio devicechange`、`loopback track ended/muted`、`capture started (重连:…)`；重连成功后恢复收音中状态。
 - **麦克风**：`getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true } })` → 16k 单声道 → 独立流式 ASR 实例 → 终句同样走 SenseVoice 二次解码 → 转写标「我：」，写入会话与对话上下文，**不参与提问触发**。`config/local.json` 设 `capture.mic:false` 可关闭。
-- **音频只在内存**：两块音频均不写入磁盘；会话记录只含文本。
+- **音频只在内存**：两块音频均不写入磁盘；会话记录只含文本。默认完全本地识别；开启云端 ASR 后仅回环面试官音频发送至所配置的云服务，麦克风音频不上传。
 - **叠字去重**：折叠流式模型常见的重复字词（「请请你」「介绍介绍」「消费消费」），保留「说说/讲讲/谢谢」等正常叠词。
 - **同音纠错**：`data/asr-fixes.json` 在字幕、终句与问答文本上做顺序替换（长词在前；可按自己的术语持续补充）。
 - **终句二次解码（SenseVoice）**：静音切句后，仅在流式已识别出文本时用 SenseVoice 离线重识别当前句作为最终文本（**回环与麦克风两路均启用**；带标点，对沙哑/鼻音/快语速更稳）；解码前做峰值归一。流式为空、RMS 低于 `asr.minFinalRms`（默认 0.0025）或仅单字无实义噪声的终句会被丢弃，避免静音/底噪下幻觉出「我。」等。日志 `tmp/main.log` 中可见 `final[sensevoice xxxms]`、`rms=` 与 `stream文本` 对照。
 - **说话人区分（可选）**：对整句提声纹 embedding，与已有说话人质心算余弦相似度；≥ `speaker.threshold`（默认 0.55）归为同一人，否则新建说话人（A/B/C…，上限 `speaker.maxSpeakers` 默认 6）；短于 `speaker.minSeconds`（0.8s）或几乎静音的片段不参与聚类；字幕和会话显示「说话人A/B」。
 - **疑问句触发**：基于疑问词/引导语/口语碎片启发式判定（覆盖显式问号、还是说、聊一下等口语句式，并过滤陈述句/语气词）；手动输入永远可用作兜底。
+
+### 云端流式 ASR（可选）
+
+默认 `asr.cloud.enabled=false`，完全本地运行。开启后采用**方案 A：云端流式为主 + 本地热备自动兜底**：
+
+- **服务与鉴权**：阿里云百炼 DashScope 实时语音识别 WebSocket，默认模型 `fun-asr-realtime`（可改 `paraformer-realtime-v2`；领域上下文仅 `fun-asr-realtime` 支持）。`apiKey` 可填 `config/local.json` 或用环境变量 `DASHSCOPE_API_KEY`；`baseUrl` 可填完整 `wss://` 地址（如 `wss://<WorkspaceId>.<region>.maas.aliyuncs.com/api-ws/v1/inference`），或只填 `workspaceId` + `region`，留空使用默认公共端点。
+- **领域上下文**：可选创建 `data/asr-cloud-context.txt`（单行、中文逗号分隔、总长 ≤400 字，放产品名/系统名/技术缩写；请勿写个人隐私），连接任务时作为 `input.context` 发送；也可用 `vocabularyId` 指定预编译热词表。
+- **切换与兜底**：云端正常时用云端 partial/final；本地流式 + SenseVoice 持续并行处理同一路回环音频作为热备。本地终句先暂存（`localFallbackDelayMs` 默认 2500ms；云端近期仍有 partial/final 活动时在 `cloudActivityGraceMs` 默认 2500ms 内等待，最长 12s），云端终句到达立即丢弃本地暂存，并在 `localFinalCooldownMs`（默认 1800ms）内忽略本地终句避免重复；云端断线/超时/任务失败/长时间无终句时用本地终句兜底并触发问答。重连按 1/2/4/…/30s 指数退避，401/403 鉴权失败停止自动重连。
+- **启动与暂停**：应用启动默认暂停，不建立云端连接；按 `Alt+P`/▶ 恢复时才连接并发送 `run-task`；暂停会发送 `finish-task` 并关闭 WebSocket，暂停期间不发送音频；退出时同样关闭。`CP_FEED_WAV` 联调模式会自动跳过默认暂停。
+- **上传与计费**：不做本地 VAD 上传前过滤；恢复后回环音频（含静音段）以 100ms PCM 帧连续上传（`heartbeat=true` 保持长静音连接），本地模型并行热备。云端按输入音频秒数计费（输出不计费）；实测句前与句间静音会计入后续句子的计费时长，因此建议面试前再恢复、结束后暂停或退出；具体单价、免费额度与账单以服务商控制台为准。
+- **数据边界**：仅回环面试官音频进入云端（内存 PCM，16k 单声道）；麦克风音频不上传；两路音频均不落盘；不启用服务商的数据合规检测参数。云端是否留存/用于训练取决于所选账号与协议条款，请按要求选择不留存/不训练，或保持云端 ASR 关闭。
+- **状态与日志**：状态栏显示 `ASR 云端` / `ASR 本地兜底` / `ASR 本地`；`tmp/main.log` 中 `[asr:cloud]` / `[asr:engine]` 记录连接、切换、重连与兜底过程（不打印 API Key）。
+- **本地模拟联调**：可用环境变量 `CP_CLOUD_ASR_ENABLED=1`、`CP_CLOUD_ASR_BASE_URL=ws://127.0.0.1:<port>/api-ws/v1/inference`、`CP_CLOUD_ASR_MODEL=fun-asr-realtime` 指向本地 mock WebSocket，验证协议、兜底与重连（不影响正常配置）。
 
 ---
 
@@ -400,9 +428,23 @@ node scripts/validate-kb.js
 |---|---|---|
 | `llm.baseUrl` | `https://api.deepseek.com` | OpenAI 兼容服务地址；可写根域名或 `/v1` 层级；若已以 `/chat/completions` 结尾则直接使用 |
 | `llm.apiKey` | `""` | 大模型 API Key；留空时读取环境变量 `DEEPSEEK_API_KEY` |
-| `llm.model` | `deepseek-chat` | 模型名 |
+| `llm.model` | `deepseek-flash` | 模型名（`deepseek-chat` 旧别名官方已公告弃用，新配置建议使用 `deepseek-flash` 或其它兼容模型） |
+| `llm.extraBody` | `{ "thinking": { "type": "disabled" } }` | 附加到 Chat Completions 请求体的参数；DeepSeek 显式模型默认开启思考，关闭以降低首字延迟。切到其它服务商时改为 `{}` 或删除 |
 | `llm.temperature` | `0.3` | 生成温度 |
 | `llm.maxTokens` | `800` | 生成最大 token |
+| `asr.cloud.enabled` | `false` | 是否启用云端流式 ASR；`false` 时完全本地运行 |
+| `asr.cloud.provider` | `"dashscope"` | 云服务类型（当前支持 `dashscope`） |
+| `asr.cloud.apiKey` | `""` | 云端 ASR API Key；留空时读取环境变量 `DASHSCOPE_API_KEY` |
+| `asr.cloud.baseUrl` | `""` | 云端 WebSocket 地址；支持完整 `wss://`、`https://`/主机名，或留空用默认端点；可用 `DASHSCOPE_BASE_URL` / `CP_CLOUD_ASR_BASE_URL` 覆盖 |
+| `asr.cloud.workspaceId` / `region` | `""` / `"cn-beijing"` | 未填 `baseUrl` 时用于拼接 `wss://<workspaceId>.<region>.maas.aliyuncs.com/...` |
+| `asr.cloud.model` | `"fun-asr-realtime"` | 实时识别模型（可改 `paraformer-realtime-v2`；仅 `fun-asr-realtime` 支持领域上下文） |
+| `asr.cloud.contextFile` | `"data/asr-cloud-context.txt"` | 可选领域术语上下文文件（≤400 字；文件不存在则忽略） |
+| `asr.cloud.vocabularyId` | `""` | 可选预编译热词列表 ID |
+| `asr.cloud.maxSentenceSilenceMs` | `1300` | 云端 VAD 断句静音阈值（ms） |
+| `asr.cloud.localFallbackDelayMs` | `2500` | 云端已连接但迟迟没有终句时，本地终句兜底等待时长 |
+| `asr.cloud.cloudActivityGraceMs` | `2500` | 云端近期仍有识别活动时推迟本地兜底判定 |
+| `asr.cloud.localFinalCooldownMs` | `1800` | 云端终句后短暂忽略本地终句避免重复 |
+| `asr.cloud.connectTimeoutMs` / `retryMaxMs` / `wsPingIntervalMs` / `wsPongTimeoutMs` | `8000` / `30000` / `15000` / `45000` | 连接超时、重连退避上限与 WebSocket 心跳参数 |
 | `asr.numThreads` | `4` | ASR/声纹推理线程数（CPU） |
 | `asr.rule1MinTrailingSilence` | `2.4` | 端点检测：静音多久切句（秒） |
 | `asr.rule2MinTrailingSilence` | `1.2` | 端点检测：边说边停的静音阈值 |
@@ -443,7 +485,7 @@ interview-copilot/
 ├─ config/
 │  └─ local.example.json     # 配置模板（local.json 运行时生成，已被忽略）
 ├─ data/
-│  └─ README.md              # 运行时数据说明（个人数据文件不入库）
+│  └─ README.md              # 运行时数据说明（个人数据文件不入库；可选的 asr-cloud-context.txt 也被忽略）
 ├─ templates/                # 虚构示例/模板，npm run init-data 复制到 data/ 与 config/
 │  ├─ kb.example.json
 │  ├─ facts.example.md
@@ -465,7 +507,7 @@ interview-copilot/
 │  ├─ validate-kb.js         # 题库校验
 │  └─ clean-kb-notes.js      # 清理答案里的内部备注与问答脚手架
 ├─ src/
-│  ├─ main/                  # 主进程（main/config/kb/qa/asr/asr-text/question-detect/speaker/sessions/llm/prompts）
+│  ├─ main/                  # 主进程（main/config/kb/qa/asr/asr-cloud/asr-text/question-detect/speaker/sessions/llm/prompts）
 │  ├─ preload/preload.js
 │  └─ renderer/              # overlay.html/css/js + capture.js
 ├─ spikes/                   # 开发尖峰脚本（回环采集/流式 ASR 自检，可选）
@@ -486,12 +528,15 @@ $env:CP_AUTO_QUIT_MS = "24000"
 .\node_modules\electron\dist\electron.exe .
 ```
 
-日志写入 `tmp/main.log`，可观察 ASR 终句、SenseVoice 耗时、说话人标签、QA 路由与耗时。`spikes/asr-streaming-test.js` 可单独验证流式模型。
+日志写入 `tmp/main.log`，可观察 ASR 终句、SenseVoice 耗时、说话人标签、QA 路由与耗时。`spikes/asr-streaming-test.js` 可单独验证流式模型。`CP_FEED_WAV` 会喂入 WAV 并自动跳过启动默认暂停；云端联调可用 `CP_CLOUD_ASR_ENABLED=1` + `CP_CLOUD_ASR_BASE_URL` 指向本地 mock WebSocket（测试脚本可用 `CP_AUTO_QUIT_MS` 自动退出）。
 
 ### 常见问题
 
 | 现象 | 排查 |
 |---|---|
+| 启动后没有字幕/没有反应 | 启动默认处于**暂停状态**（黄色状态点、按钮 ▶）；按 `Alt+P` 或点击 ▶ 恢复；`tmp/main.log` 中 `paused=true` 属正常 |
+| 云端 ASR 未生效、一直显示本地兜底 | 检查 `asr.cloud.enabled=true`、`apiKey`/`DASHSCOPE_API_KEY`、`baseUrl`/`workspaceId` 是否与百炼控制台一致；看 `[asr:cloud]` 日志（401/403 会停止自动重连）；网络异常时自动回退本地属预期行为 |
+| 云端 ASR 耗时/用量偏高 | 恢复后回环音频含静音会持续上传并按时长计费；面试前再恢复，结束后按 `Alt+P` 暂停或退出；详询服务商计费规则与免费额度 |
 | 启动白屏/报错找不到模型 | 确认 `models/` 下路径与必需文件齐全；查看 `tmp/main.log`；目录名需与 `config.js` 默认一致 |
 | 抓音失败（`capture failed`） | 确认系统有默认播放设备且正在播放声音；Windows 音频权限；某些虚拟机/远程桌面无回环设备 |
 | 回环无声/多题未自动提问 | 确认会议软件（Teams 等）的扬声器与 **Windows 默认输出设备一致**；查看 `tmp/main.log` 是否有 `[capture] audio devicechange`、`loopback track ended/muted`、`capture started (重连:…)`（会自动重连）；确认 `tmp/main.log` 中面试官回环是否有 `[asr] final`（麦克风转写不触发提问）；必要时用手动输入兜底 |
@@ -509,17 +554,21 @@ $env:CP_AUTO_QUIT_MS = "24000"
 
 ## 隐私边界与已知限制
 
-**不会离开本机**：两路音频（仅内存）、模型、会话记录、个人资料底稿、`config/local.json`。
+**默认不离开本机**：两路音频（仅内存）、模型、会话记录、个人资料底稿、`config/local.json`。关闭云端 ASR（默认）时，两路音频都不会上传。
+
+**开启云端 ASR 后**：仅回环面试官音频（内存 PCM）实时发送至你配置的实时语音服务；麦克风音频始终不上传；两路音频均不落盘。云端服务是否留存或用于训练取决于所选账号与协议条款，请选择不留存/不训练或保持云端 ASR 关闭。
 
 **会发往你配置的 LLM 服务**：问题文本、`data/facts.md`、命中题库的答案或 knowledge 提纲、文档地图摘要、最近对话文本，以及请求头中的 API Key。
 
 **请注意**：
 
-- 不要把手机号、邮箱、身份证号、客户机密、内部代码路径等不希望外发的内容写进 `facts.md`、题库答案或 `docs-map.json` 的 summary；
-- 若希望完全本地推理，可将 `llm.baseUrl` 指向本机 OpenAI 兼容服务（如本地部署的模型），但生成质量与延迟取决于本地模型能力；
+- 不要把手机号、邮箱、身份证号、客户机密、内部代码路径等不希望外发的内容写进 `facts.md`、题库答案、`docs-map.json` 的 summary 或 `asr-cloud-context.txt`；
+- 若希望完全本地推理，可将 `llm.baseUrl` 指向本机 OpenAI 兼容服务（如本地部署的模型），但生成质量与延迟取决于本地模型能力；保持 `asr.cloud.enabled=false` 可让音频完全本地处理；
 - 内容保护（`WDA_EXCLUDEFROMCAPTURE`）与回环采集受 Windows 版本、驱动与会议软件共享方式影响，属尽力而为；请务必先用 Alt+Q 演练应急隐藏；
 - 回环只录 Windows 默认输出设备；若会议软件单独指定其他扬声器或中途切换设备，回环可能无声（已加设备变更/轨道中断自动重连与日志，仍需保证默认设备一致）；
 - 本地流式小模型对专业术语、口音、沙哑嗓音有误差；已做叠字去重、同音纠错、双路 SenseVoice 二次解码与静音门控，但关键问题仍建议用手动输入核对；
+- 云端 ASR 依赖网络与账号配额；断网/鉴权失败/限额时会自动回退本地，准确率回到本地模型水平；云端服务可用性、计费与数据留存受服务商条款约束；
+- 启动默认暂停，需要手动按 `Alt+P`/▶ 恢复；如长时间不面试请暂停或退出，避免云端连接期间持续上传静音产生费用；
 - 自动提问是启发式，可能误触发/漏触发；
 - 声纹只给匿名标签，不支持重叠说话，音色相近可能合并；
 - LLM 生成内容需使用者自行判断与把关；事实诚实依赖你自己维护的 `facts.md` 与题库准确性。
@@ -530,4 +579,4 @@ $env:CP_AUTO_QUIT_MS = "24000"
 
 - 本项目采用 [MIT License](./LICENSE)。
 - 感谢开源社区在面试提词/实时转写方向的探索，设计参考见 [DESIGN.md](./DESIGN.md) 第 9 节；未复制 GPL 项目代码。
-- 依赖与模型：`electron`（MIT）、`sherpa-onnx-node`（Apache-2.0 及其依赖许可证）、zipformer/SenseVoice/Campplus 模型（各自发布方许可）；模型文件请从官方渠道下载并遵守其许可。
+- 依赖与模型：`electron`（MIT）、`sherpa-onnx-node`（Apache-2.0 及其依赖许可证）、`ws`（MIT）、zipformer/SenseVoice/Campplus 模型（各自发布方许可）；模型文件请从官方渠道下载并遵守其许可；可选云端 ASR 使用第三方实时语音服务，需遵守其服务条款与计费规则。

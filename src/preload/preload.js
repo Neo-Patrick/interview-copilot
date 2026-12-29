@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const EVENT_CHANNELS = [
-  'asr:partial', 'asr:final', 'asr:no-question', 'asr:error', 'asr:state',
+  'asr:partial', 'asr:final', 'asr:no-question', 'asr:error', 'asr:state', 'asr:engine',
   'qa:start', 'qa:kb', 'qa:kb-ai', 'qa:kb-knowledge', 'qa:analyze', 'qa:resolved', 'qa:miss',
   'qa:llm-start', 'qa:llm-delta', 'qa:llm-done',
   'qa:fusion-start', 'qa:fusion-delta', 'qa:fusion-done',

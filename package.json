@@ -2,7 +2,7 @@
   "name": "interview-copilot",
   "version": "0.1.0",
   "private": true,
-  "description": "Windows desktop interview prompt overlay: system loopback + mic capture, local streaming ASR, question bank first and BYOK OpenAI-compatible LLM fallback.",
+  "description": "Windows desktop interview prompt overlay: system loopback + mic capture, local or optional cloud streaming ASR, question bank first and BYOK OpenAI-compatible LLM fallback.",
   "license": "MIT",
   "main": "src/main/main.js",
   "engines": {
@@ -20,6 +20,7 @@
     "electron": "^45.8.2"
   },
   "dependencies": {
-    "sherpa-onnx-node": "^2.0.4"
+    "sherpa-onnx-node": "^2.0.4",
+    "ws": "^8.23.4"
   }
 }

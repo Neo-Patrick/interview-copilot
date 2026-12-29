@@ -1,5 +1,10 @@
 // OpenAI 兼容 Chat Completions 流式客户端（DeepSeek 默认）
 
+function extraBodyOf(llm) {
+  const e = llm && llm.extraBody;
+  return e && typeof e === 'object' && !Array.isArray(e) ? e : {};
+}
+
 async function streamChat({ llm, messages, onDelta, signal }) {
   const base = (llm.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
   const url = base.endsWith('/chat/completions') ? base : base + '/chat/completions';
@@ -10,7 +15,8 @@ async function streamChat({ llm, messages, onDelta, signal }) {
       Authorization: `Bearer ${llm.apiKey}`,
     },
     body: JSON.stringify({
-      model: llm.model || 'deepseek-chat',
+      ...extraBodyOf(llm),
+      model: llm.model || 'deepseek-flash',
       messages,
       stream: true,
       temperature: llm.temperature ?? 0.3,
@@ -66,7 +72,8 @@ async function chatOnce({ llm, messages, signal, maxTokens, temperature }) {
       Authorization: `Bearer ${llm.apiKey}`,
     },
     body: JSON.stringify({
-      model: llm.model || 'deepseek-chat',
+      ...extraBodyOf(llm),
+      model: llm.model || 'deepseek-flash',
       messages,
       stream: false,
       temperature: temperature ?? 0,

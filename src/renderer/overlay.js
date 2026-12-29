@@ -21,6 +21,8 @@ const state = {
   kbEditing: null,
   newDraft: null,
   appState: null,
+  asrEngine: { mode: 'local', cloudEnabled: false, detail: '' },
+  paused: false,
 };
 
 function showTab(t) {
@@ -39,17 +41,34 @@ function setDot(kind) {
 function renderStatus() {
   const st = state.appState || {};
   const cap = state.captureState === 'live' ? '收音中' : (state.captureState === 'paused' ? '已暂停' : state.captureText);
-  els.statLeft.textContent = `${cap} · 题库 ${st.kbEnabled ?? '-'}/${st.kbTotal ?? '-'} · LLM ${st.llmConfigured ? st.llmModel : '未配Key'}`;
+  const eng = state.asrEngine || {};
+  const engLabel = eng.mode === 'cloud' ? '云端' : (eng.cloudEnabled ? '本地兜底' : '本地');
+  els.statLeft.textContent = `${cap} · 题库 ${st.kbEnabled ?? '-'}/${st.kbTotal ?? '-'} · LLM ${st.llmConfigured ? st.llmModel : '未配Key'} · ASR ${engLabel}`;
   const hk = st.hotkeys || {};
   els.statRight.textContent = `${hk.toggle || 'Alt+Q'} 显隐 · ${hk.ask || 'Alt+H'} 提问 · ${hk.pause || 'Alt+P'} 暂停`;
 }
 
 async function refreshState() {
-  try { state.appState = await window.cp.getState(); } catch {}
+  try {
+    state.appState = await window.cp.getState();
+    if (state.appState && state.appState.asrEngine) state.asrEngine = state.appState.asrEngine;
+    if (state.appState && state.appState.paused) {
+      state.paused = true;
+      els.btnPause.textContent = '▶';
+      window.updateCaptureStatus('paused');
+    }
+  } catch {}
   renderStatus();
 }
 
+window.cp.on('asr:engine', (d) => {
+  if (!d) return;
+  state.asrEngine = d;
+  renderStatus();
+});
+
 window.updateCaptureStatus = (st, detail) => {
+  if (state.paused && st === 'live') { renderStatus(); return; }
   const prev = state.captureState;
   state.captureState = st;
   if (st === 'live') {
@@ -321,8 +340,10 @@ window.cp.on('asr:final', (d) => {
 window.cp.on('asr:no-question', () => {});
 window.cp.on('asr:error', (d) => { state.captureState = 'error'; state.captureText = 'ASR 错误'; setDot('error'); renderStatus(); });
 window.cp.on('asr:state', (d) => {
-  if (d.paused) { window.updateCaptureStatus('paused'); els.btnPause.textContent = '▶'; }
-  else { window.updateCaptureStatus('live'); els.btnPause.textContent = '⏸'; renderStatus(); }
+  state.paused = !!d.paused;
+  els.btnPause.textContent = state.paused ? '▶' : '⏸';
+  if (state.paused) window.updateCaptureStatus('paused');
+  else { window.updateCaptureStatus('live'); renderStatus(); }
 });
 window.cp.on('ui:focus-input', () => {
   showTab('ask');

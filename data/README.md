@@ -9,6 +9,7 @@
 | `docs-map.json` | 文档地图：供大模型做语境补全/话题定位的紧凑锚点 | `templates/docs-map.example.json` |
 | `profile/resume.md` · `self-intro.md` · `projects.md` | 个人简历、自我介绍、项目事实底稿（本地材料） | `templates/profile/*.example.md` |
 | `asr-fixes.json` | ASR 同音/近音纠错词典（可选） | `templates/asr-fixes.example.json` |
+| `asr-cloud-context.txt` | 可选：开启云端 ASR 时发送的领域术语上下文（单行、≤400 字，含产品名/系统名/技术缩写；不要写入个人隐私） | 按需手工创建（已被 `.gitignore` 忽略） |
 | `sessions/<时间>/session.json` · `transcript.md` | 每次会话的转写与问答记录（只含文本，不含音频） | 运行时自动生成 |
 
 初始化示例数据（已存在的文件默认跳过）：
