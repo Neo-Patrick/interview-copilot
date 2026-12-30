@@ -39,6 +39,19 @@ for (const it of items) {
   if (!TYPES.includes(it.type)) errors.push(`${tag}: type 非法 (${it.type})`);
   if (!it.question || !it.question.trim()) errors.push(`${tag}: question 为空`);
   if (!Array.isArray(it.variants) || !it.variants.length) warns.push(`${tag}: 无 variants`);
+  if (it.scope !== undefined) {
+    if (!it.scope || typeof it.scope !== 'object' || Array.isArray(it.scope)) {
+      errors.push(`${tag}: scope 必须是对象`);
+    } else {
+      for (const k of ['companies', 'rounds', 'directions']) {
+        if (it.scope[k] === undefined) continue;
+        if (!Array.isArray(it.scope[k])) { errors.push(`${tag}: scope.${k} 必须是数组`); continue; }
+        for (const v of it.scope[k]) {
+          if (typeof v !== 'string' || !v.trim()) errors.push(`${tag}: scope.${k} 含空/非字符串值`);
+        }
+      }
+    }
+  }
   if (it.type === 'knowledge') {
     if (it.answer && it.answer.trim()) warns.push(`${tag}: knowledge 类不应存长答案`);
     if (!it.boundary) errors.push(`${tag}: knowledge 缺 boundary`);
@@ -81,6 +94,41 @@ for (const it of items) {
     for (const x of a) if (b.has(x)) inter++;
     const jac = inter / Math.max(1, a.size + b.size - inter);
     if (jac > 0.55) warns.push(`${it.id} 与 fixed ${f.id} 题干相似度 ${jac.toFixed(2)}`);
+  }
+}
+
+// 场景预设校验（文件可选）
+const SCENES_FILE = path.join(ROOT, 'data', 'scene-profiles.json');
+if (fs.existsSync(SCENES_FILE)) {
+  try {
+    const sj = JSON.parse(fs.readFileSync(SCENES_FILE, 'utf8'));
+    const profiles = Array.isArray(sj.profiles) ? sj.profiles : [];
+    if (!Array.isArray(sj.profiles)) errors.push('scene-profiles: profiles 必须是数组');
+    const pids = new Set();
+    for (const p of profiles) {
+      const tag = 'scene ' + ((p && p.id) || '?');
+      if (!p || typeof p !== 'object') { errors.push('scene-profiles: 场景项必须是对象'); continue; }
+      if (!p.id) errors.push(tag + ': 缺少 id');
+      if (pids.has(p.id)) errors.push(tag + ': id 重复');
+      pids.add(p.id);
+      if (!p.name || !String(p.name).trim()) errors.push(tag + ': name 为空');
+      if (p.types !== undefined && !Array.isArray(p.types)) errors.push(tag + ': types 必须是数组');
+      if (p.disableIds !== undefined && !Array.isArray(p.disableIds)) errors.push(tag + ': disableIds 必须是数组');
+      if (p.extraItems !== undefined && !Array.isArray(p.extraItems)) errors.push(tag + ': extraItems 必须是数组');
+      const eids = new Set();
+      for (const ex of (Array.isArray(p.extraItems) ? p.extraItems : [])) {
+        const etag = tag + ' / ' + ((ex && ex.id) || '?');
+        if (!ex || typeof ex !== 'object') { errors.push(etag + ': 专属题必须是对象'); continue; }
+        if (!ex.id) errors.push(etag + ': 缺少 id');
+        if (eids.has(ex.id)) errors.push(etag + ': 专属题 id 重复');
+        eids.add(ex.id);
+        if (!ex.question || !String(ex.question).trim()) errors.push(etag + ': question 为空');
+        if (!['fixed', 'project', 'mix', 'knowledge'].includes(ex.type)) errors.push(etag + ': type 非法');
+        if (ex.type !== 'knowledge' && (!ex.answer || !String(ex.answer).trim())) errors.push(etag + ': 缺 answer');
+      }
+    }
+  } catch (e) {
+    errors.push('scene-profiles 解析失败: ' + (e && e.message || e));
   }
 }
 

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { normalize } = require('./kb');
+const { effectiveItems } = require('./scenes');
 const { buildMessages, buildAnalystMessages, buildFusionMessages, buildKnowledgeMessages } = require('./prompts');
 const { streamChat, chatOnce } = require('./llm');
 
@@ -24,11 +25,13 @@ function parseJsonLoose(text) {
 }
 
 class QA {
-  constructor({ cfg, kb, session, factsPath }) {
+  constructor({ cfg, kb, session, factsPath, sceneStore }) {
     this.cfg = cfg;
     this.kb = kb;
     this.session = session;
     this.factsPath = factsPath;
+    this.sceneStore = sceneStore || null;
+    this.scene = null;
     this.emit = () => {};
     this.seq = 0;
     this.abort = null;
@@ -69,9 +72,23 @@ class QA {
     this.lastAsked = null;
   }
 
-  resetForSession(session) {
+  setScene(profile) {
+    this.scene = profile ? JSON.parse(JSON.stringify(profile)) : null;
+  }
+
+  resetForSession(session, profile) {
     this.endSession();
     this.session = session;
+    this.scene = profile ? JSON.parse(JSON.stringify(profile)) : null;
+  }
+
+  _activeItems() {
+    return effectiveItems(this.kb.items, this.scene);
+  }
+
+  _activeMap(items) {
+    const list = Array.isArray(items) ? items : this._activeItems();
+    return new Map(list.map((it) => [it.id, it]));
   }
 
   addTranscript(text, role) {
@@ -114,7 +131,8 @@ class QA {
     };
   }
 
-  _retrieve(q) {
+  _retrieve(q, activeItems) {
+    const active = Array.isArray(activeItems) ? activeItems : this._activeItems();
     const t0 = Date.now();
     const thr = this.cfg.kb?.threshold ?? 2.0;
     const minCov = this.cfg.kb?.minCoverage ?? 0.4;
@@ -128,7 +146,7 @@ class QA {
     const candMap = new Map();
     let primary = null;
     for (const idx of order) {
-      const res = this.kb.search(parts[idx], 3);
+      const res = this.kb.search(parts[idx], 3, active);
       for (const c of res.candidates) {
         const prev = candMap.get(c.item.id);
         if (!prev || c.score > prev.score) candMap.set(c.item.id, c);
@@ -149,8 +167,9 @@ class QA {
 
   // LLM 预分析（带文档地图/锚点/最近对话）：语境补全 + 锚点定位 + 是否题库
   async _analyze(q, signal) {
-    const items = this.kb.items.filter((it) => it.enabled !== false);
+    const items = this._activeItems();
     if (!items.length) return null;
+    const activeMap = this._activeMap(items);
     const ttl = (this.cfg.context && this.cfg.context.anchorTtlMs) || 240000;
     const anchorFresh = this.anchor && this.anchor.id && (Date.now() - this.anchor.at < ttl);
     let anchorText = '';
@@ -177,7 +196,7 @@ class QA {
     });
     const j = parseJsonLoose(raw) || {};
     const kbId = typeof j.kb_id === 'string' ? j.kb_id : null;
-    const item = kbId ? this.kb.getById(kbId) : null;
+    const item = kbId ? activeMap.get(kbId) : null;
     const belongs = j.belongs === true && !!item && item.enabled !== false;
     const anchorId = (typeof j.anchor === 'string' && this.docTitle[j.anchor]) ? j.anchor : null;
     const resolvedRaw = typeof j.resolved_question === 'string' ? j.resolved_question.trim() : '';
@@ -201,6 +220,15 @@ class QA {
     const existing = [item.question || '', ...(item.variants || [])].map((s) => normalize(s).replace(/\s+/g, ''));
     if (existing.some((e) => e && (e === norm || e.includes(norm) || norm.includes(e)))) return false;
     const variants = [...(item.variants || []), text].slice(-12);
+    const sceneExtra = !!(this.scene && this.sceneStore && Array.isArray(this.scene.extraItems) && this.scene.extraItems.some((e) => e && e.id === item.id));
+    if (sceneExtra) {
+      const updated = this.sceneStore.updateExtraItem(this.scene.id, item.id, { variants });
+      if (updated) {
+        const local = this.scene.extraItems.find((e) => e && e.id === item.id);
+        if (local) local.variants = variants.slice();
+        return true;
+      }
+    }
     this.kb.upsert({ ...item, variants });
     return true;
   }
@@ -272,7 +300,9 @@ class QA {
 
     const t0 = Date.now();
     const llmOk = !!(this.cfg.llm && this.cfg.llm.apiKey);
-    const { primary, cands, bm25Ms } = this._retrieve(q);
+    const activeItems = this._activeItems();
+    const activeMap = this._activeMap(activeItems);
+    const { primary, cands, bm25Ms } = this._retrieve(q, activeItems);
 
     // Tier A：BM25 高置信直中（精确题面或高分）→ 原文即时展示，不花预分析时间
     if (primary && primary.confident) {
@@ -355,10 +385,10 @@ class QA {
       }
 
       // 归属判定：优先 LLM；否则用补全后的完整问题再跑一次 BM25
-      let aiItem = analysis && analysis.belongs ? this.kb.getById(analysis.kb_id) : null;
+      let aiItem = analysis && analysis.belongs ? activeMap.get(analysis.kb_id) : null;
       let via = 'ai-analyze';
       if (!aiItem && resolved && resolved !== q) {
-        const r2 = this._retrieve(resolved);
+        const r2 = this._retrieve(resolved, activeItems);
         if (r2.primary && r2.primary.confident) {
           aiItem = r2.primary.item;
           via = 'resolved-bm25';

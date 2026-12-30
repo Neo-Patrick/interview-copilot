@@ -44,6 +44,8 @@ Windows 11 线上面试提词浮窗小工具：**系统内录 + 麦克风双路�
   3. 不属于题库 → 用 `facts.md` 事实材料兜底生成；确认命中题库的题再流式生成「AI 融合版」。
 - **context 补全**：结合文档地图（`docs-map.json`）+ 最近对话 + 当前话题锚点，把「它」「这块」「那为什么」这类追问补全为完整问题再检索/生成。
 - **四类题库**：`fixed`（固定口径）、`project`（纯项目事实）、`mix`（八股+项目事实）、`knowledge`（纯知识题，只存诚实边界与要点提纲，命中时现场 AI 生成）。题库支持应用内增删改/启用/搜索，新问法自动回写变体。
+- **动态场景**：题目可标记适用公司 / 轮次 / 技术方向，再在「场景」页保存场景预设（维度 + 题型范围 + 停用题目 + 场景专属题）。开始页选择场景后按该场景过滤题库并显示可用题数，开始面试后场景锁定，会话记录保存场景信息。
+- **固定题快捷条**：在题库中可固定任意数量题目并支持「仅看固定」筛选；面试提词区顶部默认平铺前 3 道固定题，点一下直接提问，超出部分折叠为「更多固定题」滚动面板；固定列表保存于 `data/pinned.json`。
 - **会话留痕**：转写与问答记录保存为 `data/sessions/<时间>/session.json` 与 `transcript.md`（只含文本，不含音频）。
 
 ---
@@ -131,7 +133,9 @@ curl.exe -L -o models\3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onn
 | `data/profile/resume.md` · `self-intro.md` · `projects.md` | 你的原始资料底稿（项目事实、自我介绍稿、简历要点） | 否（除非你手动写入 facts/kb） | 自己编写/整理，可参考 `templates/profile/` |
 | `data/facts.md` | 去敏事实摘要，AI 兜底与融合版的事实依据 | **是**（每次问答相关调用） | 步骤 2 生成 |
 | `data/docs-map.json` | 话题锚点索引：id / title / summary，用于语境补全与话题定位 | **是**（仅摘要行） | 步骤 3 生成 |
-| `data/kb.json` | 四类题库：fixed / project / mix / knowledge | 命中时发送答案或提纲 | 步骤 4~7 生成/合并 |
+| `data/kb.json` | 四类题库：fixed / project / mix / knowledge；可选 `scope` 标记适用公司/轮次/技术方向 | 命中时发送答案或提纲 | 步骤 4~7 生成/合并 |
+| `data/scene-profiles.json` | 场景预设（公司/轮次/方向 + 题型范围/停用/专属题）与当前选择 | 否（仅用于筛选题库） | 应用「场景」tab 管理，或从 `templates/scene-profiles.example.json` 初始化 |
+| `data/pinned.json` | 固定题 id 列表（不限数量，按添加顺序展示在提词区快捷条） | 否 | 应用「题库」tab 点击「固定」；或从 `templates/pinned.example.json` 初始化 |
 | `data/asr-fixes.json` | ASR 同音纠错词典（可选） | 否 | 步骤 8 维护 |
 | `data/asr-cloud-context.txt` | 可选：云端 ASR 领域术语上下文（≤400 字，单行） | 仅开启云端 ASR 时发给云 ASR | 按需手工创建 |
 | `config/local.json` | API Key、模型、阈值、快捷键 | 仅 API Key 作为请求头 | 从示例复制后填写 |
@@ -313,6 +317,7 @@ node scripts/validate-kb.js
 | `sourceRef` | knowledge（可选） | 提取来源的 project/mix id 数组 |
 | `source` | 全部 | 来源标记（如 `demo`/`manual`/`generated:project`） |
 | `enabled` | 全部 | 是否启用（默认 true） |
+| `scope` | 全部（可选） | 适用维度：`companies` / `rounds` / `directions` 字符串数组；留空或 `*` 表示该维度不限，多个值之间为“或”，不同维度之间为“且” |
 
 示例条目见 `templates/kb.example.json`（四类各一条虚构示例）。追问格式说明：
 
@@ -322,6 +327,56 @@ node scripts/validate-kb.js
 - 追问 1：为什么这样做？ → 加答：一句话回答。
 - 追问 2：还有什么方案？ → 加答：另一句回答。
 ```
+
+### `data/scene-profiles.json`（version 1，可选）
+
+场景预设：按公司、轮次、技术方向筛选题目，并可限定题型范围、停用某些题目或添加仅该场景可用的专属题。
+
+```json
+{
+  "version": 1,
+  "activeProfileId": "scene-demo",
+  "profiles": [
+    {
+      "id": "scene-demo",
+      "name": "示例公司 · 一面 · Java 后端",
+      "company": "示例公司",
+      "round": "一面",
+      "direction": "Java 后端",
+      "types": [],
+      "disableIds": ["fixed-demo-1"],
+      "extraItems": [
+        {
+          "id": "extra-demo-1",
+          "type": "fixed",
+          "question": "为什么选择我们公司？",
+          "variants": ["为什么想加入我们"],
+          "tags": ["动机"],
+          "answer": "示例回答（请替换为真实内容）",
+          "source": "scene:scene-demo",
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+- 场景匹配：题目在某个维度未设置 `scope` 时视为通用；设置后必须与该场景对应维度一致（同一维度多个值任一匹配）。场景字段留空表示该维度不限制。
+- `types` 为空数组表示全部题型；可填 `fixed` / `project` / `mix` / `knowledge` 的子集。
+- `disableIds` 为该场景下额外停用的题库条目 id；`extraItems` 为场景专属题（字段同题库条目；若 id 与题库条目相同则覆盖该条目的答案，适合公司定制回答）。
+- 开始面试后场景选择被锁定（主进程拒绝切换/修改），会话的 `session.json` 与 `transcript.md` 会记录场景快照。
+
+### `data/pinned.json`（version 1，可选）
+
+```json
+{
+  "version": 1,
+  "ids": ["fixed-demo-1", "proj-demo-1"]
+}
+```
+
+固定数量不限；面试提词区顶部默认平铺前 3 道当前场景可见的固定题，其余折叠为「更多固定题」面板（可滚动、直接点击提问或取消固定）。场景切换后不可见的固定题仍保留在列表中，回到对应场景/全部题库时恢复显示；题库页可开启「仅看固定」集中管理。
 
 ### `data/docs-map.json`
 
@@ -398,10 +453,12 @@ node scripts/validate-kb.js
 
 | 操作 | 说明 |
 |---|---|
-| 开始面试 | 「提词」tab 启动后显示开始页：环境摘要（题库/LLM/ASR）+ 大按钮「开始面试」+ 设备/计费提示；本地模型分阶段异步预热期间按钮显示「正在准备本地模型…」并禁用，预热完成变为「开始面试」。点击后才新建独立会话、开始采集、显示转写/问答/输入栏并连接云端（若开启）。开始页不响应 `Alt+Z`/`Alt+H`，也不申请回环/麦克风；顶部仍可切「题库」「记录」tab |
+| 开始面试 | 「提词」tab 启动后显示开始页：环境摘要（场景/题库/LLM/ASR）+ 面试场景选择器（显示可用题/全库启用题数，可跳转「场景」管理）+ 大按钮「开始面试」+ 设备/计费提示；本地模型分阶段异步预热期间按钮显示「正在准备本地模型…」并禁用，预热完成变为「开始面试」。点击后才新建独立会话、开始采集、显示转写/问答/输入栏并连接云端（若开启）。开始页不响应 `Alt+Z`/`Alt+H`，也不申请回环/麦克风；顶部仍可切「题库」「场景」「记录」tab |
 | 自动提词 | 回环 ASR 切句 → 疑问句启发式触发 → 检索与问答流水线；自动问题与手动问题共用同一管线 |
+| 固定题快捷条 | 面试中提词区顶部显示固定题：默认平铺前 3 道，其余折叠为「更多固定题」滚动面板（可直接点击提问/取消固定）；开始页隐藏 |
 | 手动提问 | 底部输入框打字 + 回车；Alt+H 聚焦；也支持点击「相关」候选胶囊直接提问（仅面试中显示，开始页隐藏） |
-| 题库 | 顶部「题库」标签：搜索、编辑、启用/停用、新增、删除；改动即时落盘 `data/kb.json` |
+| 题库 | 顶部「题库」标签：搜索、编辑（含题型与适用公司/轮次/方向）、固定（不限数量，显示在提词区快捷条；支持「仅看固定」筛选）、启用/停用、新增、删除；改动即时落盘 `data/kb.json` / `data/pinned.json` |
+| 场景 | 顶部「场景」标签：新增/编辑/删除场景预设、设置公司/轮次/方向、题型范围、停用题目、场景专属题、设为当前；面试进行中场景锁定为只读 |
 | 记录 | 顶部「记录」标签：按开始时间倒序列出已结束且有内容的场次（时间/转写与问答条数/时长/首题预览）；点击进入详情查看完整转写与问答；支持导出 Markdown、导出 JSON（系统另存为）与删除（二次确认后移入系统回收站）；进行中场次不列出且禁止查看/删除 |
 | 热键 | `Alt+Q` 打开/关闭浮窗（应急隐藏）· `Alt+H` 聚焦输入框（仅面试中）· `Alt+Z` 暂停/继续收音（仅面试中；开始页不响应） |
 | 透明度按钮 ◐ | 启动/准备页默认 不透明 1.0；开始面试后自动切换为 标准 0.68；结束面试回到不透明；点击在 标准 0.68 ↔ 不透明 1.0 之间切换（不持久化） |
@@ -507,6 +564,8 @@ interview-copilot/
 │  └─ README.md              # 运行时数据说明（个人数据文件不入库；可选的 asr-cloud-context.txt 也被忽略）
 ├─ templates/                # 虚构示例/模板，npm run init-data 复制到 data/ 与 config/
 │  ├─ kb.example.json
+│  ├─ scene-profiles.example.json
+│  ├─ pinned.example.json
 │  ├─ facts.example.md
 │  ├─ docs-map.example.json
 │  ├─ asr-fixes.example.json
@@ -526,7 +585,7 @@ interview-copilot/
 │  ├─ validate-kb.js         # 题库校验
 │  └─ clean-kb-notes.js      # 清理答案里的内部备注与问答脚手架
 ├─ src/
-│  ├─ main/                  # 主进程（main/config/kb/qa/asr/asr-cloud/asr-text/question-detect/speaker/sessions/llm/prompts）
+│  ├─ main/                  # 主进程（main/config/kb/scenes/pinned/qa/asr/asr-cloud/asr-text/question-detect/speaker/sessions/llm/prompts）
 │  ├─ preload/preload.js
 │  └─ renderer/              # overlay.html/css/js + capture.js
 ├─ spikes/                   # 开发尖峰脚本（回环采集/流式 ASR 自检，可选）

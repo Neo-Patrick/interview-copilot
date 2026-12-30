@@ -12,6 +12,7 @@
       <div class="tabs">
         <button id="tab-ask" class="tab active">提词</button>
         <button id="tab-kb" class="tab">题库</button>
+        <button id="tab-scene" class="tab">场景</button>
         <button id="tab-history" class="tab">记录</button>
       </div>
       <div class="win-btns">
@@ -29,6 +30,12 @@
         <div class="start-title">准备开始面试</div>
         <div class="start-desc">点击下方按钮后才会开始收音、识别并显示提词。</div>
         <div class="start-status" id="start-status">…</div>
+        <div class="start-scene-row">
+          <label for="start-scene">面试场景</label>
+          <select id="start-scene"></select>
+          <button id="start-scene-manage" type="button" title="管理场景预设">管理</button>
+        </div>
+        <div class="start-scene-info" id="start-scene-info"></div>
         <button id="btn-start">开始面试</button>
         <div id="start-warmup" class="start-warmup">正在加载本地识别模型…</div>
         <ul class="start-tips">
@@ -44,6 +51,7 @@
         <div id="hist"></div>
         <div id="live"><span class="who">面试官</span><span id="live-text">等待收音…</span></div>
       </section>
+      <div id="pinned-bar" class="hidden"></div>
       <section id="qa">
         <div id="qa-empty">题库命中即显示原文；未命中自动 AI 生成（也可下方手动输入）</div>
         <div id="qa-body" class="hidden">
@@ -63,10 +71,23 @@
     <main id="view-kb" class="hidden">
       <div class="kb-toolbar">
         <input id="kb-search" placeholder="搜索题目 / 标签…" />
+        <span id="pinned-count" class="dim"></span>
+        <button id="kb-only-pinned" title="仅显示已固定的题目">仅看固定</button>
         <button id="kb-new">＋新增</button>
         <button id="kb-reload" title="重新从磁盘加载">↻</button>
       </div>
       <div id="kb-list"></div>
+    </main>
+
+    <main id="view-scene" class="hidden">
+      <div class="scene-toolbar">
+        <span class="scene-title">场景预设</span>
+        <span id="scene-lock-hint" class="dim scene-lock-hint"></span>
+        <button id="scene-new">＋新增</button>
+        <button id="scene-reload" title="重新从磁盘加载">↻</button>
+      </div>
+      <div id="scene-notice" class="history-notice hidden"></div>
+      <div id="scene-list"></div>
     </main>
 
     <main id="view-history" class="hidden">

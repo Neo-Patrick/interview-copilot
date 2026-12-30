@@ -79,6 +79,8 @@ const DEFAULTS = {
     senseVoiceDir: 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17',
     speakerModel: 'models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx',
     kbFile: 'data/kb.json',
+    sceneProfilesFile: 'data/scene-profiles.json',
+    pinnedFile: 'data/pinned.json',
     factsFile: 'data/facts.md',
     docMapFile: 'data/docs-map.json',
     sessionsDir: 'data/sessions',
@@ -111,6 +113,7 @@ function load() {
   if (!cfg.asr.cloud.baseUrl && process.env.DASHSCOPE_BASE_URL) cfg.asr.cloud.baseUrl = process.env.DASHSCOPE_BASE_URL;
   if (process.env.CP_CLOUD_ASR_BASE_URL) cfg.asr.cloud.baseUrl = process.env.CP_CLOUD_ASR_BASE_URL;
   if (process.env.CP_CLOUD_ASR_ENABLED === '1') cfg.asr.cloud.enabled = true;
+  if (process.env.CP_CLOUD_ASR_ENABLED === '0') cfg.asr.cloud.enabled = false;
   if (process.env.CP_CLOUD_ASR_MODEL) cfg.asr.cloud.model = process.env.CP_CLOUD_ASR_MODEL;
   return cfg;
 }

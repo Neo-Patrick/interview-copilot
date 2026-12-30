@@ -10,6 +10,8 @@ const { dedupeAsrText, applyAsrFixes } = require('./asr-text');
 const { looksLikeQuestion } = require('./question-detect');
 const { QA } = require('./qa');
 const { Session, sessionToMarkdown, listHistorySessions, readHistorySession } = require('./sessions');
+const { SceneStore, sceneCounts, snapshotScene, effectiveItems } = require('./scenes');
+const { PinnedStore } = require('./pinned');
 const { CloudAsr } = require('./asr-cloud');
 
 const ROOT = config.ROOT;
@@ -34,6 +36,8 @@ let asrErrLogged = false;
 let session = null;
 let kb = null;
 let qa = null;
+let sceneStore = null;
+let pinnedStore = null;
 let asr = null;
 let micAsr = null;
 let micErrLogged = false;
@@ -56,6 +60,39 @@ let lastCloudActivityAt = 0;
 
 function send(ch, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(ch, payload);
+}
+
+function activeSceneProfile() {
+  if (!sceneStore) return null;
+  try { return sceneStore.getActiveProfile(); } catch { return null; }
+}
+
+function pinnedPayload() {
+  const ids = pinnedStore ? pinnedStore.list() : [];
+  const activeProfile = activeSceneProfile();
+  const active = effectiveItems(kb ? kb.items : [], activeProfile);
+  const byId = new Map(active.map((it) => [it.id, it]));
+  const items = ids.map((id) => byId.get(id)).filter(Boolean).map((it) => ({
+    id: it.id,
+    question: it.question || '',
+    type: it.type || 'fixed',
+  }));
+  return { ok: true, ids, items };
+}
+
+function sceneStatePayload() {
+  const active = activeSceneProfile();
+  const profiles = sceneStore ? sceneStore.list() : [];
+  const stats = {};
+  for (const profile of profiles) stats[profile.id] = sceneCounts(kb ? kb.items : [], profile);
+  return {
+    profiles,
+    activeProfileId: active ? active.id : null,
+    activeProfile: active,
+    locked: started,
+    counts: sceneCounts(kb ? kb.items : [], active),
+    stats,
+  };
 }
 
 function normalizeAsrText(raw) {
@@ -495,8 +532,9 @@ function startInterview(reason) {
   }
   started = true;
   resetInterviewRuntime('start');
-  session = new Session(path.join(ROOT, cfg.paths.sessionsDir));
-  if (qa) qa.resetForSession(session);
+  const profile = activeSceneProfile();
+  session = new Session(path.join(ROOT, cfg.paths.sessionsDir), { scene: snapshotScene(profile) });
+  if (qa) qa.resetForSession(session, profile);
   paused = true;
   dlog('[interview] start session=', path.basename(session.dir), 'reason=', reason || 'button');
   setPaused(false);
@@ -581,14 +619,20 @@ if (!gotSingleLock) {
 
 app.whenReady().then(() => {
   config.writeTemplateIfMissing();
+  const sceneFileRel = (cfg.paths && cfg.paths.sceneProfilesFile) || 'data/scene-profiles.json';
+  sceneStore = new SceneStore(path.isAbsolute(sceneFileRel) ? sceneFileRel : path.join(ROOT, sceneFileRel));
+  const pinnedFileRel = (cfg.paths && cfg.paths.pinnedFile) || 'data/pinned.json';
+  pinnedStore = new PinnedStore(path.isAbsolute(pinnedFileRel) ? pinnedFileRel : path.join(ROOT, pinnedFileRel));
+  const bootScene = activeSceneProfile();
   kb = new KB(path.join(ROOT, cfg.paths.kbFile));
-  session = started ? new Session(path.join(ROOT, cfg.paths.sessionsDir)) : null;
+  session = started ? new Session(path.join(ROOT, cfg.paths.sessionsDir), { scene: snapshotScene(bootScene) }) : null;
   const svDir = path.join(ROOT, cfg.paths.senseVoiceDir || 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17');
   const asrShared = { online: null, offline: null, offlineTried: false };
   asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir, { shared: asrShared });
   micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir, { shared: asrShared });
   speakerTracker = new SpeakerTracker(cfg, path.join(ROOT, cfg.paths.speakerModel || 'models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'));
-  qa = new QA({ cfg, kb, session, factsPath: path.join(ROOT, cfg.paths.factsFile) });
+  qa = new QA({ cfg, kb, session, factsPath: path.join(ROOT, cfg.paths.factsFile), sceneStore });
+  if (started) qa.setScene(bootScene);
   qa.setEmitter((ch, payload) => {
     if (ch !== 'qa:llm-delta' && ch !== 'qa:fusion-delta') {
       const brief = { id: payload.id };
@@ -640,8 +684,59 @@ app.whenReady().then(() => {
   ipcMain.on('qa:ask', (_e, { text, trigger }) => { if (started) qa.ask(text, trigger || 'manual'); });
   ipcMain.handle('kb:list', () => kb.list());
   ipcMain.handle('kb:save', (_e, item) => kb.upsert(item));
-  ipcMain.handle('kb:delete', (_e, id) => kb.remove(id));
+  ipcMain.handle('kb:delete', (_e, id) => { const ok = kb.remove(id); if (ok && pinnedStore) pinnedStore.remove(id); return ok; });
   ipcMain.handle('kb:reload', () => { kb.load(); return kb.items.length; });
+  ipcMain.handle('pinned:list', () => {
+    try { return pinnedPayload(); }
+    catch (e) { return { ok: false, error: String(e && e.message || e), ids: [], items: [] }; }
+  });
+  ipcMain.handle('pinned:add', (_e, id) => {
+    try {
+      const sid = String(id || '').trim();
+      const exists = !!kb.getById(sid) || (sceneStore ? sceneStore.list().some((p) => (p.extraItems || []).some((x) => x && x.id === sid)) : false);
+      if (!exists) return { ok: false, error: '题目不存在' };
+      pinnedStore.add(sid);
+      dlog('[pinned] add', sid);
+      return pinnedPayload();
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  });
+  ipcMain.handle('pinned:remove', (_e, id) => {
+    try {
+      const sid = String(id || '').trim();
+      pinnedStore.remove(sid);
+      dlog('[pinned] remove', sid);
+      return pinnedPayload();
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  });
+  ipcMain.handle('scene:list', () => {
+    try { return { ok: true, ...sceneStatePayload() }; }
+    catch (e) { return { ok: false, error: String(e && e.message || e), profiles: [], activeProfileId: null, activeProfile: null, locked: started, counts: { available: 0, total: 0 }, stats: {} }; }
+  });
+  ipcMain.handle('scene:set-active', (_e, id) => {
+    if (started) return { ok: false, error: '面试进行中，场景已锁定，结束后再切换' };
+    try {
+      sceneStore.setActive(id);
+      dlog('[scene] active=', id || 'all');
+      return { ok: true, ...sceneStatePayload() };
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  });
+  ipcMain.handle('scene:save', (_e, profile) => {
+    if (started) return { ok: false, error: '面试进行中，场景已锁定，结束后再修改' };
+    try {
+      const saved = sceneStore.upsertProfile(profile);
+      dlog('[scene] saved=', saved.id, 'name=', saved.name);
+      return { ok: true, profile: saved, ...sceneStatePayload() };
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  });
+  ipcMain.handle('scene:delete', (_e, id) => {
+    if (started) return { ok: false, error: '面试进行中，场景已锁定，结束后再修改' };
+    try {
+      const removed = sceneStore.deleteProfile(id);
+      if (!removed) return { ok: false, error: '场景不存在' };
+      dlog('[scene] deleted=', id);
+      return { ok: true, ...sceneStatePayload() };
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  });
   const sessionsRoot = () => path.join(ROOT, cfg.paths.sessionsDir);
   const activeSessionDir = () => (started && session ? session.dir : null);
   ipcMain.handle('history:list', () => {
@@ -701,7 +796,10 @@ app.whenReady().then(() => {
       return { ok: false, error: String(e && e.message || e) };
     }
   });
-  ipcMain.handle('app:get-state', () => ({
+  ipcMain.handle('app:get-state', () => {
+    const sceneActive = activeSceneProfile();
+    const sceneCnt = sceneCounts(kb.items, sceneActive);
+    return {
     kbTotal: kb.items.length,
     kbEnabled: kb.items.filter((i) => i.enabled !== false).length,
     llmConfigured: !!(cfg.llm && cfg.llm.apiKey),
@@ -721,7 +819,17 @@ app.whenReady().then(() => {
     modelsWarming: warmStarted && !warmReady,
     modelsError: warmError,
     devFeed: DEV_FEED,
-  }));
+    scene: {
+      activeProfileId: sceneActive ? sceneActive.id : null,
+      name: sceneActive ? sceneActive.name : '',
+      company: sceneActive ? sceneActive.company : '',
+      round: sceneActive ? sceneActive.round : '',
+      direction: sceneActive ? sceneActive.direction : '',
+      available: sceneCnt.available,
+      total: sceneCnt.total,
+    },
+    };
+  });
 
   Menu.setApplicationMenu(null);
   createWindow();

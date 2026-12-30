@@ -4,7 +4,9 @@
 
 | 路径 | 说明 | 初始来源 |
 |---|---|---|
-| `kb.json` | 题库（version 2，四类题型） | `templates/kb.example.json`（虚构示例，请替换） |
+| `kb.json` | 题库（version 2，四类题型；可选 `scope` 适用公司/轮次/方向） | `templates/kb.example.json`（虚构示例，请替换） |
+| `scene-profiles.json` | 场景预设（公司/轮次/方向、题型范围、停用题目、场景专属题）与当前选择；在应用「场景」tab 管理 | `templates/scene-profiles.example.json` |
+| `pinned.json` | 固定题 id 列表（不限数量）；在应用「题库」tab 点击「固定」维护并支持「仅看固定」筛选；面试提词区顶部默认显示前 3 道，其余折叠在「更多固定题」面板 | `templates/pinned.example.json` |
 | `facts.md` | 去敏事实摘要，是 AI 兜底生成答案的唯一事实依据 | `templates/facts.example.md` |
 | `docs-map.json` | 文档地图：供大模型做语境补全/话题定位的紧凑锚点 | `templates/docs-map.example.json` |
 | `profile/resume.md` · `self-intro.md` · `projects.md` | 个人简历、自我介绍、项目事实底稿（本地材料） | `templates/profile/*.example.md` |

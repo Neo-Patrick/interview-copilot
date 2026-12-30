@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { normalizeScope } = require('./scenes');
 
 const normalize = (s) => (s || '').normalize('NFKC').toLowerCase();
 
@@ -38,6 +39,7 @@ class KB {
   constructor(filePath) {
     this.filePath = filePath;
     this.items = [];
+    this._scopedCache = new Map();
     this.load();
   }
 
@@ -54,6 +56,7 @@ class KB {
       this.items = [];
     }
     this._index = null;
+    this._scopedCache = new Map();
   }
 
   save() {
@@ -83,6 +86,7 @@ class KB {
       enabled: item.enabled !== false,
       updatedAt: new Date().toISOString(),
     };
+    if (item.scope !== undefined) rec.scope = normalizeScope(item.scope);
     if (Array.isArray(item.factsRef)) rec.factsRef = item.factsRef;
     if (Array.isArray(item.numbersUsed)) rec.numbersUsed = item.numbersUsed;
     if (item.boundary !== undefined) rec.boundary = item.boundary;
@@ -91,6 +95,7 @@ class KB {
     else this.items.push(rec);
     this.save();
     this._index = null;
+    this._scopedCache = new Map();
     return rec;
   }
 
@@ -100,15 +105,17 @@ class KB {
     if (this.items.length !== n) {
       this.save();
       this._index = null;
+      this._scopedCache = new Map();
       return true;
     }
     return false;
   }
 
-  _buildIndex() {
+  _buildIndex(items) {
     const docs = [];
-    for (const it of this.items) {
-      if (it.enabled === false) continue;
+    const source = Array.isArray(items) ? items : this.items;
+    for (const it of source) {
+      if (!it || it.enabled === false) continue;
       // 题面/变体/标签加权（重复 2 次），答案全文权重 1
       const field =
         `${it.question || ''} ${it.question || ''} ` +
@@ -127,12 +134,30 @@ class KB {
       totalLen += d.len;
       for (const t of d.tf.keys()) df.set(t, (df.get(t) || 0) + 1);
     }
-    this._index = { docs, df, avgdl: docs.length ? totalLen / docs.length : 1, N: docs.length };
+    return { docs, df, avgdl: docs.length ? totalLen / docs.length : 1, N: docs.length };
   }
 
-  search(query, topN = 3) {
-    if (!this._index) this._buildIndex();
-    const { docs, df, avgdl, N } = this._index;
+  _getIndex(items) {
+    if (!Array.isArray(items)) {
+      if (!this._index) this._index = this._buildIndex(this.items);
+      return this._index;
+    }
+    const list = items.filter((it) => it && it.enabled !== false);
+    const key = list
+      .map((it) => [it.id, it.updatedAt || '', it.type || '', it.question || '', (it.variants || []).join('|'), (it.answer || '').length, it.enabled === false ? '0' : '1'].join('\u0002'))
+      .join('\u0001');
+    if (!this._scopedCache) this._scopedCache = new Map();
+    let idx = this._scopedCache.get(key);
+    if (!idx) {
+      idx = this._buildIndex(list);
+      if (this._scopedCache.size >= 8) this._scopedCache.clear();
+      this._scopedCache.set(key, idx);
+    }
+    return idx;
+  }
+
+  search(query, topN = 3, items) {
+    const { docs, df, avgdl, N } = this._getIndex(items);
     if (!N) return { best: null, candidates: [] };
     const cleaned = cleanQuery(query);
     const qNorm = cleaned;

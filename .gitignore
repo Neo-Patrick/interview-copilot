@@ -12,6 +12,8 @@ config/local.json
 
 # 运行时个人数据：不入库，请用 npm run init-data 从 templates/ 生成示例，或按 README 生成自己的数据
 data/kb.json
+data/scene-profiles.json
+data/pinned.json
 data/facts.md
 data/docs-map.json
 data/asr-fixes.json

@@ -30,10 +30,19 @@ function qaSourceLabel(qa) {
   return '未命中 / 无答案';
 }
 
+function sceneLabel(scene) {
+  if (!scene || typeof scene !== 'object') return '';
+  const dims = [scene.company, scene.round, scene.direction].filter(Boolean).join(' / ');
+  if (dims) return `${scene.name || ''}（${dims}）`;
+  return scene.name || '';
+}
+
 function sessionToMarkdown(id, data) {
   const d = data || {};
   const lines = ['# 面试会话记录', ''];
   if (id) lines.push(`场次：${id}`);
+  const sceneText = sceneLabel(d.scene);
+  if (sceneText) lines.push(`场景：${sceneText}`);
   lines.push(`开始：${d.startedAt || ''}`);
   if (d.endedAt) lines.push(`结束：${d.endedAt}`);
   lines.push('', '## 转写', '');
@@ -58,7 +67,7 @@ function sessionToMarkdown(id, data) {
 }
 
 class Session {
-  constructor(sessionsRoot) {
+  constructor(sessionsRoot, opts) {
     const now = new Date();
     const base = stamp(now);
     let dir = path.join(sessionsRoot, base);
@@ -67,6 +76,16 @@ class Session {
     this.dir = dir;
     fs.mkdirSync(this.dir, { recursive: true });
     this.data = { startedAt: now.toISOString(), transcript: [], qa: [] };
+    if (opts && opts.scene && typeof opts.scene === 'object') {
+      this.data.scene = {
+        id: opts.scene.id || '',
+        name: opts.scene.name || '',
+        company: opts.scene.company || '',
+        round: opts.scene.round || '',
+        direction: opts.scene.direction || '',
+        types: Array.isArray(opts.scene.types) ? opts.scene.types.slice() : [],
+      };
+    }
     this.save();
   }
 
@@ -135,6 +154,12 @@ function listHistorySessions(sessionsRoot, opts) {
       endedAt: endedMs != null ? new Date(endedMs).toISOString() : null,
       transcriptCount: transcript.length,
       qaCount: qa.length,
+      scene: data.scene && typeof data.scene === 'object' ? {
+        name: data.scene.name || '',
+        company: data.scene.company || '',
+        round: data.scene.round || '',
+        direction: data.scene.direction || '',
+      } : null,
       preview,
     });
   }
@@ -165,4 +190,4 @@ function readHistorySession(sessionsRoot, id) {
   return { id: sid, dir: dirAbs, data };
 }
 
-module.exports = { Session, sessionToMarkdown, listHistorySessions, readHistorySession };
+module.exports = { Session, sceneLabel, sessionToMarkdown, listHistorySessions, readHistorySession };

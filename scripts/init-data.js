@@ -9,6 +9,8 @@ const force = process.argv.includes('--force');
 const copies = [
   ['config/local.example.json', 'config/local.json'],
   ['templates/kb.example.json', 'data/kb.json'],
+  ['templates/scene-profiles.example.json', 'data/scene-profiles.json'],
+  ['templates/pinned.example.json', 'data/pinned.json'],
   ['templates/facts.example.md', 'data/facts.md'],
   ['templates/docs-map.example.json', 'data/docs-map.json'],
   ['templates/asr-fixes.example.json', 'data/asr-fixes.json'],
