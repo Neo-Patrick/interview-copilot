@@ -15,7 +15,7 @@ Windows 11 桌面运行的线上面试提词小工具：
 | 形态 | Windows 11 桌面小工具：置顶半透明浮窗 + 系统内录；仅本机、单人使用 |
 | 场景 | 本人电脑端线上会议面试 / 模拟面试练习 |
 | 音频 | 双路采集：① WASAPI 系统内录（loopback）抓会议远端声音（面试官，可做逐句声纹聚类标 A/B/C；设备切换/轨道中断自动重连）；② 麦克风抓本人声音（标「我」，仅本地识别进入对话上下文，不参与提问触发）。两路音频均只在内存，**不落盘；默认不出本机**；开启云端 ASR 后仅回环面试官音频发送至所配置的云服务，麦克风仍只在本地处理 |
-| 识别 | 启动停在开始页（待开始：不采集、不处理音频、不建立云端任务；点击「开始面试」后才创建会话、开始采集并连接云端；`Alt+P`/⏸ 仅面试中暂停/继续且保留界面；「结束面试」停止采集/断开云端/清空上下文回到开始页）；本地流式 ASR（sherpa-onnx，CPU int8）+ SenseVoice 终句二次解码（回环与麦克风两路，可关闭）；流式为空或低能量终句门控防静音幻觉；可选云端实时 ASR（DashScope `fun-asr-realtime`）采用「云端为主 + 本地热备自动兜底」，仅回环音频上云 |
+| 识别 | 启动停在开始页（待开始：不采集、不处理音频、不建立云端任务；点击「开始面试」后才创建会话、开始采集并连接云端；`Alt+Z`/⏸ 仅面试中暂停/继续且保留界面；「结束面试」停止采集/断开云端/清空上下文回到开始页）；本地流式 ASR（sherpa-onnx，CPU int8）+ SenseVoice 终句二次解码（回环与麦克风两路，可关闭）；流式为空或低能量终句门控防静音幻觉；可选云端实时 ASR（DashScope `fun-asr-realtime`）采用「云端为主 + 本地热备自动兜底」，仅回环音频上云 |
 | 答案 | 题库优先：高置信命中直接展示题库原文要点；未命中/弱命中 → LLM 预分析语境与题库归属 → 命中则展示原文并生成 AI 融合版；不属于题库则用事实材料兜底生成 |
 | 发给 LLM | 问题文本 + 去敏事实摘要 + 命中时的题库原文/提纲；**不上传音频**。题库答案与事实材料中不要写入你不希望发送给云端模型的信息 |
 | 题库 | 独立本地题库（应用内增删改/启用/标签）；四类题型（fixed / project / mix / knowledge），支持脚本校验与按 id 合并 |
@@ -129,7 +129,7 @@ Windows 11 桌面运行的线上面试提词小工具：
 | 壳 | Electron 45（Node 22.12+） | 浮窗、全局快捷键、setContentProtection、回环音频授权 |
 | 系统内录 | Chromium `getDisplayMedia` 回环（`audio: 'loopback'`） | 通过 `session.setDisplayMediaRequestHandler` 授权，免用户选择器；仅录 Windows 默认输出设备 |
 | 采集容错 | `devicechange` + track `ended/muted` + 3 秒轮询 | 回环轨道中断/设备切换时自动重新申请回环并按退避重试，写 `[capture]` 日志；重连成功恢复收音状态 |
-| 本地 ASR | `sherpa-onnx-node@2.0.4` + 流式双语 zipformer int8 | 流式字幕；SenseVoice int8 终句二次解码（回环/麦克风两路，可关闭）；空静音/低能量终句门控防「我。」类幻觉 |
+| 本地 ASR | `sherpa-onnx-node@2.0.4` + 流式双语 zipformer int8 | 流式字幕；SenseVoice int8 终句二次解码（回环/麦克风两路，可关闭）；两路共享同一份流式/离线模型实例，开始页分阶段异步预热；空静音/低能量终句门控防「我。」类幻觉 |
 | 云端 ASR（可选） | 阿里云百炼 DashScope 实时语音识别 WebSocket（`ws` 客户端） | 默认 `fun-asr-realtime`（可改 `paraformer-realtime-v2`）；仅回环音频上云，云端为主 + 本地热备自动兜底；断线重连与静默兜底；开始页点击「开始面试」后才建立连接 |
 | 声纹聚类 | sherpa-onnx `SpeakerEmbeddingExtractor` + Campplus 模型（可选） | 逐句 embedding 与质心余弦相似度聚类，匿名标签 A/B/C… |
 | 检索 | 自实现 BM25（中文 char bigram，无需分词依赖） | 毫秒级，命中阈值可配置 |
@@ -161,7 +161,7 @@ interview-copilot/
 ├─ data/                # 运行时个人数据（忽略）、README.md
 ├─ models/              # 本地 ASR/声纹模型（自行下载，忽略）
 ├─ spikes/              # 开发期回环/ASR 尖峰验证脚本（可选）
-└─ start.bat            # Windows 启动入口
+└─ start.bat / start.vbs # Windows 启动入口（start.vbs 无黑框静默启动，start.bat 为兼容包装）
 ```
 
 ## 9. 参考开源项目与许可证说明

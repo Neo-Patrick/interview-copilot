@@ -5,7 +5,7 @@ const EVENT_CHANNELS = [
   'qa:start', 'qa:kb', 'qa:kb-ai', 'qa:kb-knowledge', 'qa:analyze', 'qa:resolved', 'qa:miss',
   'qa:llm-start', 'qa:llm-delta', 'qa:llm-done',
   'qa:fusion-start', 'qa:fusion-delta', 'qa:fusion-done',
-  'ui:focus-input', 'kb:changed', 'history:changed',
+  'ui:focus-input', 'kb:changed', 'history:changed', 'app:warmup',
 ];
 
 contextBridge.exposeInMainWorld('cp', {
@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('cp', {
   },
   sendAudio: (f32, source) => ipcRenderer.send('audio:chunk', f32, source || 'loop'),
   audioStatus: (s) => ipcRenderer.send('audio:status', s),
+  uiReady: () => ipcRenderer.send('ui:ready'),
   ask: (text, trigger) => ipcRenderer.send('qa:ask', { text, trigger: trigger || 'manual' }),
   startInterview: () => ipcRenderer.invoke('interview:start'),
   endInterview: () => ipcRenderer.invoke('interview:end'),

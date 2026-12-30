@@ -5,7 +5,7 @@ const els = {
   inputbar: $('inputbar'),
   btnStart: $('btn-start'), btnEnd: $('btn-end'),
   btnPause: $('btn-pause'), btnHide: $('btn-hide'), btnQuit: $('btn-quit'), btnOpacity: $('btn-opacity'),
-  startStatus: $('start-status'), startCloudTip: $('start-cloud-tip'),
+  startStatus: $('start-status'), startCloudTip: $('start-cloud-tip'), startWarmup: $('start-warmup'),
   transcript: $('transcript'), hist: $('hist'), liveText: $('live-text'),
   qaEmpty: $('qa-empty'), qaBody: $('qa-body'), badge: $('badge'), qtime: $('qtime'),
   question: $('question'), resolvedLine: $('resolved-line'), answer: $('answer'), cands: $('cands'),
@@ -39,6 +39,8 @@ const state = {
   historyDetail: null,
   historyNoticeTimer: null,
   historyDeleting: false,
+  warmup: { ready: false, warming: false, error: '' },
+  starting: false,
 };
 
 function renderViews() {
@@ -75,7 +77,7 @@ function renderStatus() {
   const engLabel = eng.mode === 'cloud' ? '云端' : (eng.cloudEnabled ? '本地兜底' : '本地');
   els.statLeft.textContent = `${cap} · 题库 ${st.kbEnabled ?? '-'}/${st.kbTotal ?? '-'} · LLM ${st.llmConfigured ? st.llmModel : '未配Key'} · ASR ${engLabel}`;
   const hk = st.hotkeys || {};
-  els.statRight.textContent = `${hk.toggle || 'Alt+Q'} 显隐 · ${hk.ask || 'Alt+H'} 提问 · ${hk.pause || 'Alt+P'} 暂停`;
+  els.statRight.textContent = `${hk.toggle || 'Alt+Q'} 显隐 · ${hk.ask || 'Alt+H'} 提问 · ${hk.pause || 'Alt+Z'} 暂停`;
 }
 
 function renderStartInfo() {
@@ -87,12 +89,42 @@ function renderStartInfo() {
   const asrText = `ASR ${eng.mode === 'cloud' ? '云端' : (eng.cloudEnabled ? '云端优先（本地兜底）' : '本地')}`;
   els.startStatus.textContent = `${kbText} · ${llmText} · ${asrText}`;
   els.startCloudTip.classList.toggle('hidden', !eng.cloudEnabled);
+  renderStartButton();
+}
+
+function renderStartButton() {
+  if (!els.btnStart) return;
+  if (state.starting) {
+    els.btnStart.disabled = true;
+    els.btnStart.textContent = '正在开始…';
+  } else if (!state.warmup.ready) {
+    els.btnStart.disabled = true;
+    els.btnStart.textContent = state.warmup.warming ? '正在准备本地模型…' : '正在启动…';
+  } else {
+    els.btnStart.disabled = false;
+    els.btnStart.textContent = '开始面试';
+  }
+  if (els.startWarmup) {
+    const show = !state.warmup.ready;
+    els.startWarmup.classList.toggle('hidden', !show);
+    els.startWarmup.textContent = state.warmup.error
+      ? ('本地模型预热失败：' + state.warmup.error)
+      : (state.warmup.phase || '正在加载本地识别模型…');
+  }
 }
 
 async function refreshState() {
   try {
     state.appState = await window.cp.getState();
     if (state.appState && state.appState.asrEngine) state.asrEngine = state.appState.asrEngine;
+    if (state.appState) {
+      state.warmup = {
+        ready: !!state.appState.modelsReady,
+        warming: !!state.appState.modelsWarming,
+        error: state.appState.modelsError || '',
+        phase: '',
+      };
+    }
     if (!state.stateApplied && state.appState) {
       applyInterviewState({ started: !!state.appState.started, paused: !!state.appState.paused });
     }
@@ -100,6 +132,13 @@ async function refreshState() {
   renderStatus();
   renderStartInfo();
 }
+
+window.cp.on('app:warmup', (d) => {
+  if (!d) return;
+  state.warmup = { ready: !!d.ready, warming: !!d.warming, error: d.error || '', phase: d.phase || '' };
+  renderStartInfo();
+  renderStartButton();
+});
 
 window.cp.on('asr:engine', (d) => {
   if (!d) return;
@@ -176,6 +215,8 @@ function applyInterviewState(d) {
   const wasStarted = state.started;
   state.started = !!d.started;
   state.paused = !!d.paused;
+  if (state.started && !wasStarted) setAlpha(0); // 开始面试：切换为标准透明度
+  if (!state.started && wasStarted) setAlpha(1); // 结束面试回到准备页：不透明
   if (!state.started) {
     if (wasStarted) resetPromptView();
     state.captureState = 'ready';
@@ -721,18 +762,21 @@ els.input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); sendAsk(); }
 });
 els.btnStart.onclick = async () => {
-  if (state.started) return;
-  els.btnStart.disabled = true;
-  const old = els.btnStart.textContent;
-  els.btnStart.textContent = '正在开始…';
+  if (state.started || state.starting || !state.warmup.ready) return;
+  state.starting = true;
+  renderStartButton();
   try {
     const res = await window.cp.startInterview();
-    if (res) applyInterviewState(res);
+    if (res && res.started) applyInterviewState(res);
+    else if (res && res.warming) {
+      state.warmup = { ready: false, warming: true, error: '' };
+      renderStartButton();
+    }
   } catch (e) {
     console.error('[start]', e);
   } finally {
-    els.btnStart.disabled = false;
-    els.btnStart.textContent = old;
+    state.starting = false;
+    renderStartButton();
   }
 };
 els.btnEnd.onclick = async () => {
@@ -753,17 +797,20 @@ els.btnPause.onclick = () => { if (state.started) window.cp.togglePause(); };
 els.btnHide.onclick = () => window.cp.hideWindow();
 els.btnQuit.onclick = () => window.cp.quitApp();
 
-// 背景透明度一键切换：标准 0.68 ↔ 不透明 1.0（每次启动默认标准）
+// 背景透明度一键切换：开始页默认 不透明 1.0，开始面试后自动切换为 标准 0.68；◐ 可手动切换（不持久化）
 const ALPHA_LEVELS = [0.68, 1.0];
 const ALPHA_NAMES = ['标准', '不透明'];
-let alphaIdx = 0;
+let alphaIdx = 1;
 function applyAlpha() {
   document.documentElement.style.setProperty('--panel-alpha', String(ALPHA_LEVELS[alphaIdx]));
   els.btnOpacity.title = `背景透明度：${ALPHA_NAMES[alphaIdx]}（点击切换）`;
 }
-els.btnOpacity.onclick = () => {
-  alphaIdx = (alphaIdx + 1) % ALPHA_LEVELS.length;
+function setAlpha(idx) {
+  alphaIdx = ((idx % ALPHA_LEVELS.length) + ALPHA_LEVELS.length) % ALPHA_LEVELS.length;
   applyAlpha();
+}
+els.btnOpacity.onclick = () => {
+  setAlpha(alphaIdx + 1);
 };
 
 // ---------- KB tab ----------
@@ -878,5 +925,11 @@ els.kbReload.onclick = async () => { await window.cp.kbReload(); await loadKb();
 // ---------- init ----------
 applyAlpha();
 renderViews();
-refreshState();
+renderStartButton();
 setDot('');
+(async () => {
+  await refreshState();
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (window.cp.uiReady) window.cp.uiReady();
+  }));
+})();

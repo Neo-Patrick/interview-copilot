@@ -72,7 +72,7 @@ const DEFAULTS = {
   hotkeys: {
     toggle: 'Alt+Q', // 打开/关闭浮窗
     ask: 'Alt+H',    // 聚焦输入框（手动提问）
-    pause: 'Alt+P',  // 暂停/继续收音
+    pause: 'Alt+Z',  // 暂停/继续收音
   },
   paths: {
     modelDir: 'models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20',

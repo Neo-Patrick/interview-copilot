@@ -60,6 +60,7 @@ class AsrEngine {
     this.modelDir = modelDir;
     this.senseVoiceDir = senseVoiceDir || '';
     this.disableOffline = !!(opts && opts.disableOffline);
+    this.shared = (opts && opts.shared) || null;
     this.rec = null;
     this.stream = null;
     this.lastPartial = '';
@@ -72,10 +73,9 @@ class AsrEngine {
     this.uttPeak = 0;
   }
 
-  init() {
+  _createOnline() {
     const d = this.modelDir;
-    const t0 = Date.now();
-    this.rec = new sherpa.OnlineRecognizer({
+    return new sherpa.OnlineRecognizer({
       featConfig: { sampleRate: 16000, featureDim: 80 },
       modelConfig: {
         transducer: {
@@ -95,6 +95,16 @@ class AsrEngine {
       rule2MinTrailingSilence: this.cfg.asr?.rule2MinTrailingSilence ?? 1.2,
       rule3MinUtteranceLength: this.cfg.asr?.rule3MinUtteranceLength ?? 20,
     });
+  }
+
+  init() {
+    const t0 = Date.now();
+    if (this.shared) {
+      if (!this.shared.online) this.shared.online = this._createOnline();
+      this.rec = this.shared.online;
+    } else {
+      this.rec = this._createOnline();
+    }
     this.stream = this.rec.createStream();
     this.ready = true;
     this.initMs = Date.now() - t0;
@@ -109,6 +119,36 @@ class AsrEngine {
     const model = path.join(d, 'model.int8.onnx');
     const tokens = path.join(d, 'tokens.txt');
     if (!d || !fs.existsSync(model) || !fs.existsSync(tokens)) return;
+    if (this.shared) {
+      if (!this.shared.offlineTried) {
+        this.shared.offlineTried = true;
+        try {
+          const t0 = Date.now();
+          this.shared.offline = new sherpa.OfflineRecognizer({
+            featConfig: { sampleRate: 16000, featureDim: 80 },
+            modelConfig: {
+              senseVoice: {
+                model,
+                language: this.cfg.asr?.senseVoiceLanguage || 'zh',
+                useInverseTextNormalization: 1,
+              },
+              tokens,
+              numThreads: this.cfg.asr?.numThreads ?? 4,
+              provider: 'cpu',
+              debug: 0,
+            },
+          });
+          this.shared.offlineInitMs = Date.now() - t0;
+        } catch (e) {
+          this.shared.offline = null;
+          this.shared.offlineErr = String((e && e.message) || e);
+        }
+      }
+      this.offline = this.shared.offline || null;
+      if (this.shared.offlineInitMs != null) this.offlineInitMs = this.shared.offlineInitMs;
+      if (this.shared.offlineErr) this.offlineErr = this.shared.offlineErr;
+      return;
+    }
     try {
       const t0 = Date.now();
       this.offline = new sherpa.OfflineRecognizer({

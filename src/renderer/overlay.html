@@ -17,7 +17,7 @@
       <div class="win-btns">
         <button id="btn-opacity" title="切换背景透明度">◐</button>
         <button id="btn-end" class="end-btn hidden" title="结束本次面试">结束面试</button>
-        <button id="btn-pause" class="hidden" title="暂停/继续收音 (Alt+P)">⏸</button>
+        <button id="btn-pause" class="hidden" title="暂停/继续收音 (Alt+Z)">⏸</button>
         <button id="btn-hide" title="隐藏窗口 (Alt+Q 呼出/关闭)">✕</button>
         <button id="btn-quit" title="退出程序">⏻</button>
       </div>
@@ -30,9 +30,10 @@
         <div class="start-desc">点击下方按钮后才会开始收音、识别并显示提词。</div>
         <div class="start-status" id="start-status">…</div>
         <button id="btn-start">开始面试</button>
+        <div id="start-warmup" class="start-warmup">正在加载本地识别模型…</div>
         <ul class="start-tips">
           <li>请确认会议软件扬声器与 Windows 默认输出设备一致。</li>
-          <li>面试中按 Alt+P 可暂停/继续，结束时点击右上角「结束面试」。</li>
+          <li>面试中按 Alt+Z 可暂停/继续，结束时点击右上角「结束面试」。</li>
           <li id="start-cloud-tip" class="hidden">云端 ASR 已启用：按输入音频时长计费（含静音段），结束后请及时点击「结束面试」。</li>
         </ul>
       </div>

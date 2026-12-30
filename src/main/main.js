@@ -26,6 +26,9 @@ let win = null;
 const DEV_FEED = !!process.env.CP_FEED_WAV;
 let started = DEV_FEED;    // 面试是否已开始（准备页为 false；联调 WAV 模式自动开始）
 let paused = !DEV_FEED;    // 未开始/暂停时不处理音频、不连接云端
+let warmReady = false;
+let warmStarted = false;
+let warmError = '';
 let asrErrLogged = false;
 
 let session = null;
@@ -409,7 +412,7 @@ function registerHotkeys() {
     win.show(); win.focus();
     send('ui:focus-input');
   });
-  reg(hk.pause || 'Alt+P', () => {
+  reg(hk.pause || 'Alt+Z', () => {
     if (!started) return;
     setPaused(!paused);
   });
@@ -440,7 +443,52 @@ function resetInterviewRuntime(tag) {
   micErrLogged = false;
 }
 
+function finishWarmup(t0) {
+  warmReady = true;
+  dlog('[asr] warmup done', (Date.now() - t0) + 'ms');
+  send('app:warmup', { ready: true, warming: false, error: warmError, ms: Date.now() - t0 });
+  if (DEV_FEED) startDevFeed();
+}
+
+function startWarmupOnce() {
+  if (warmStarted) return;
+  warmStarted = true;
+  const t0 = Date.now();
+  warmError = '';
+  send('app:warmup', { ready: false, warming: true, phase: '正在加载离线识别模型…' });
+  setTimeout(() => {
+    try {
+      const ok = asr.hasOffline();
+      dlog('[asr] senseVoice=', ok, asr.offlineInitMs ? asr.offlineInitMs + 'ms' : '', asr.offlineErr || '');
+      const micSv = micAsr.hasOffline();
+      dlog('[asr] mic senseVoice=', micSv, '(shared)', micAsr.offlineErr || '');
+    } catch (e) {
+      warmError = String((e && e.message) || e);
+      dlog('[asr] senseVoice init error', warmError);
+    }
+    send('app:warmup', { ready: false, warming: true, phase: '正在加载流式识别模型…' });
+    setTimeout(() => {
+      try { asr.init(); dlog('[asr] loopback engine ready', asr.initMs + 'ms'); } catch (e) { dlog('[asr] loopback engine error', String(e && e.message || e)); }
+      try { micAsr.init(); dlog('[asr] mic engine ready', micAsr.initMs + 'ms'); } catch (e) { dlog('[asr] mic engine error', String(e && e.message || e)); }
+      send('app:warmup', { ready: false, warming: true, phase: '正在加载声纹模型…' });
+      setTimeout(() => {
+        try {
+          const spOk = speakerTracker.available();
+          dlog('[speaker] model=', spOk, speakerTracker.initMs ? speakerTracker.initMs + 'ms' : '', speakerTracker.err || '');
+        } catch (e) {
+          dlog('[speaker] init error', String(e && e.message || e));
+        }
+        finishWarmup(t0);
+      }, 20);
+    }, 20);
+  }, 20);
+}
+
 function startInterview(reason) {
+  if (!warmReady) {
+    startWarmupOnce();
+    return { started, paused, warming: true };
+  }
   if (started) {
     if (paused) setPaused(false);
     return { started, paused };
@@ -536,20 +584,10 @@ app.whenReady().then(() => {
   kb = new KB(path.join(ROOT, cfg.paths.kbFile));
   session = started ? new Session(path.join(ROOT, cfg.paths.sessionsDir)) : null;
   const svDir = path.join(ROOT, cfg.paths.senseVoiceDir || 'models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17');
-  asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir);
-  micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir);
+  const asrShared = { online: null, offline: null, offlineTried: false };
+  asr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir, { shared: asrShared });
+  micAsr = new AsrEngine(cfg, path.join(ROOT, cfg.paths.modelDir), svDir, { shared: asrShared });
   speakerTracker = new SpeakerTracker(cfg, path.join(ROOT, cfg.paths.speakerModel || 'models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'));
-  setTimeout(() => {
-    try {
-      const ok = asr.hasOffline();
-      dlog('[asr] senseVoice=', ok, asr.offlineInitMs ? asr.offlineInitMs + 'ms' : '', asr.offlineErr || '');
-      const micSv = micAsr.hasOffline();
-      dlog('[asr] mic senseVoice=', micSv, micAsr.offlineInitMs ? micAsr.offlineInitMs + 'ms' : '', micAsr.offlineErr || '');
-      const spOk = speakerTracker.available();
-      dlog('[speaker] model=', spOk, speakerTracker.initMs ? speakerTracker.initMs + 'ms' : '', speakerTracker.err || '');
-      try { micAsr.init(); dlog('[asr] mic engine ready', micAsr.initMs + 'ms'); } catch (e) { dlog('[asr] mic engine error', String(e && e.message || e)); }
-    } catch (e) { dlog('[asr] senseVoice init error', String(e && e.message || e)); }
-  }, 300);
   qa = new QA({ cfg, kb, session, factsPath: path.join(ROOT, cfg.paths.factsFile) });
   qa.setEmitter((ch, payload) => {
     if (ch !== 'qa:llm-delta' && ch !== 'qa:fusion-delta') {
@@ -592,6 +630,7 @@ app.whenReady().then(() => {
   });
 
   ipcMain.on('audio:chunk', (_e, f32, source) => { if (started && !paused) onAudio(f32, source || 'loop'); });
+  ipcMain.on('ui:ready', () => startWarmupOnce());
   ipcMain.on('toggle-pause', () => { if (started) setPaused(!paused); });
   ipcMain.handle('interview:start', () => startInterview('button'));
   ipcMain.handle('interview:end', () => endInterview());
@@ -672,12 +711,15 @@ app.whenReady().then(() => {
     sessionDir: session ? path.relative(ROOT, session.dir) : '',
     factsLen: (() => { try { return fs.readFileSync(path.join(ROOT, cfg.paths.factsFile), 'utf8').length; } catch { return 0; } })(),
     asrModel: path.basename(cfg.paths.modelDir),
-    asrSecondPass: asr.hasOffline(),
+    asrSecondPass: !!asr.offline,
     asrEngine: { mode: cloudActive ? 'cloud' : 'local', cloudEnabled: cloudUsable, detail: cloudDetail },
-    speakerEnabled: speakerTracker ? speakerTracker.available() : false,
+    speakerEnabled: !!(speakerTracker && speakerTracker.extractor),
     micEnabled: cfg.capture ? cfg.capture.mic !== false : true,
     started,
     paused,
+    modelsReady: warmReady,
+    modelsWarming: warmStarted && !warmReady,
+    modelsError: warmError,
     devFeed: DEV_FEED,
   }));
 
@@ -690,7 +732,8 @@ app.whenReady().then(() => {
     dlog('[app] renderer loaded');
     send('asr:state', { started, paused });
     send('asr:engine', { mode: cloudActive ? 'cloud' : 'local', cloudEnabled: cloudUsable, detail: cloudDetail });
-    setTimeout(startDevFeed, 1200);
+    send('app:warmup', { ready: warmReady, warming: warmStarted && !warmReady, error: warmError });
+    setTimeout(() => { startWarmupOnce(); }, 1500);
   });
 
   app.on('window-all-closed', () => { app.quit(); });

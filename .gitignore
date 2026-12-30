@@ -4,6 +4,9 @@ fallback/
 tmp/
 *.log
 
+# 本地私有内容（仅本机使用，不进入公开仓库）
+local/
+
 # 本地配置（含 API Key）
 config/local.json
 
@@ -14,7 +17,7 @@ data/docs-map.json
 data/asr-fixes.json
 data/asr-cloud-context.txt
 data/profile/*
-data/kb-*.json
+data/kb-*
 data/kb-archive/
 data/sessions/
 data/sim-tests/

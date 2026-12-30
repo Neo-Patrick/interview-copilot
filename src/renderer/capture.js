@@ -5,6 +5,9 @@
   let state = null;
   let capturing = false;
   let deviceListenerAdded = false;
+  let devFeed = false;
+  let initialized = false;
+  let pendingEvent = null;
 
   function pump(track, source) {
     const ctx = new AudioContext({ sampleRate: 16000 });
@@ -201,15 +204,28 @@
     });
   }
 
-  window.cp.on('asr:state', (d) => {
+  function onStateEvent(d) {
     if (!d) return;
+    if (!initialized) { pendingEvent = d; return; }
+    if (devFeed) return;
     if (d.started) { if (!capturing) beginCapture(); }
     else stopCapture();
-  });
+  }
+  window.cp.on('asr:state', onStateEvent);
 
   (async function init() {
     try { state = await window.cp.getState(); } catch {}
-    if (state && state.devFeed) { report('live', 'dev-feed'); return; }
+    initialized = true;
+    if (state && state.devFeed) {
+      devFeed = true;
+      report('live', 'dev-feed');
+      return;
+    }
     if (state && state.started) beginCapture();
+    if (pendingEvent) {
+      const d = pendingEvent;
+      pendingEvent = null;
+      onStateEvent(d);
+    }
   })();
 })();
